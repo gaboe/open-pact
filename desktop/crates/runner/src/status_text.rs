@@ -5622,7 +5622,8 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_password_length_card_keeps_its_command_though_the_reader_gives_no_cause() {
+    fn the_windows_password_length_card_names_the_setting_and_no_command_though_the_reader_gives_no_cause()
+     {
         let report = samples::report_why_windows();
         let manifest = open_pact_core::Manifest::parse(
             samples::manifest_text(&samples::manifest_control(
@@ -5641,7 +5642,12 @@ mod tests {
         let fix = device
             .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
             .expect("a fix");
-        assert_eq!(fix.command.as_deref(), Some("net accounts /minpwlen:12"));
+        assert_eq!(fix.command, None);
+        assert!(
+            fix.steps.contains("set it to at least 12,"),
+            "{}",
+            fix.steps
+        );
         // A length that already meets the requirement gets no command: it would lower the minimum.
         let met = device
             .cause_fix("password_min_length", &ControlValue::Integer(14), &[])

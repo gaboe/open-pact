@@ -532,11 +532,6 @@ pub(crate) const AUTOLOGIN_COMMANDS: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\
 reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultPassword /f"#;
 pub(crate) const SECURE_BOOT_COMMAND: &str = "shutdown /r /fw /t 0";
 
-/// The command that sets the minimum password length that `net accounts` takes.
-pub(crate) fn net_accounts_command(min: i32) -> String {
-    format!("net accounts /minpwlen:{}", min.max(1))
-}
-
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
 /// maps each page to a launch command of its own, and runs nothing that a result or a file names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

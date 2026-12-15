@@ -3261,18 +3261,11 @@ mod windows_length_text_tests {
     }
 
     #[test]
-    fn the_czech_length_hint_names_the_exact_command_or_setting() {
-        for min in [1, 10, 14] {
+    fn the_czech_length_hint_names_the_setting_and_the_number() {
+        for min in [1, 10, 14, 15, 128] {
             let czech = library_text(&CS, &english_hint(min));
             assert!(
-                czech.contains(&format!("net accounts /minpwlen:{min},")),
-                "{czech}"
-            );
-        }
-        for min in [15, 128] {
-            let czech = library_text(&CS, &english_hint(min));
-            assert!(
-                czech.contains(&format!("nastavte na {min} se zapnutou")),
+                czech.contains(&format!("nastavte alespoň na {min} se zapnutou")),
                 "{czech}"
             );
             assert!(
@@ -3280,6 +3273,7 @@ mod windows_length_text_tests {
                 "{czech}"
             );
             assert!(czech.contains("verze 2004 nebo novější"), "{czech}");
+            assert!(!czech.contains("net accounts"), "{czech}");
         }
         let czech = library_text(&CS, &english_hint(129));
         assert!(czech.contains("nejvýše 128 znaků"), "{czech}");

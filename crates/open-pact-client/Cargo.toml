@@ -29,7 +29,7 @@ semver = "1"
 tokio = { workspace = true, features = ["process", "sync"] }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 anyhow = "1"
 toml = "1.1.8"
 uuid = { version = "1", features = ["v4"] }

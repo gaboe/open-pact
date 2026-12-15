@@ -2299,10 +2299,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ochrana BitLockerem je pozastavená, takže Windows se na PIN při spuštění neptá. Nejdřív obnovte ochranu systémového disku, jak říká kontrola Šifrování disku. Nastavený PIN zůstane.",
     ),
     (
-        "BitLocker is off or its protection is suspended, so Windows does not ask for a startup PIN. First turn on or resume BitLocker for the system drive, as the Disk encryption control says.",
-        "BitLocker je vypnutý nebo je jeho ochrana pozastavená, takže Windows se na PIN při spuštění neptá. Nejdřív BitLocker pro systémový disk zapněte nebo obnovte ochranu, jak říká kontrola Šifrování disku.",
-    ),
-    (
         "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.",
         "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Windows Home nemůže PIN při spuštění nastavit. Ve Windows Pro, Enterprise a Education požádejte IT, aby zapnulo zásadu „Při spuštění vyžadovat další ověření“ a přidalo ochránce PIN. Neodstraňujte ochránce jen s čipem TPM dřív, než PIN funguje a obnovovací klíč je uložený.",
     ),
@@ -2451,12 +2447,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte.",
     ),
     (
-        "This is a rule of this computer, not your password. Run net accounts /minpwlen:{} in an administrator terminal, or ask whoever manages this computer.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. Spusťte v terminálu správce net accounts /minpwlen:{}, nebo požádejte toho, kdo počítač spravuje.",
-    ),
-    (
-        "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home cannot set a minimum above 14.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení (ve Windows Pro, Enterprise nebo Education, ne v Home) > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje. Windows Home nemůže nastavit minimum nad 14.",
+        "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to at least {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home has no Local Security Policy.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení (ve Windows Pro, Enterprise nebo Education, ne v Home) > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte alespoň na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje. Windows Home nemá Místní zásady zabezpečení.",
     ),
     (
         "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",

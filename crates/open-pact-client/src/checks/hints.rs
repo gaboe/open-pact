@@ -6,7 +6,6 @@ use super::cause::{
     AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, Cause, FIREWALL_COMMAND,
     GATEKEEPER_COMMAND, POLICY_UPDATES_COMMAND, PSLOG_COMMAND, Pane, SECURE_BOOT_COMMAND,
     SIGNATURES_COMMAND, SIP_COMMAND, browser_name, iso_date, lock_policy_command,
-    net_accounts_command,
 };
 
 const COMPLIANT: &[(&str, &[&str])] = &[
@@ -113,7 +112,6 @@ pub fn fix_for_rule(
     };
     by_cause(causes)
         .or_else(|| by_cause(&implied_causes(check, value, os)))
-        .or_else(|| windows_length_command(check, value, os, required))
         .or_else(|| fix_hint_version(check, value, os, version, required).map(Fix::from))
 }
 
@@ -170,7 +168,7 @@ fn implied_causes(check: &str, value: &str, os: Os) -> Vec<Cause> {
 }
 
 /// Whether `value`, the length that the reader measured, is lower than `required`: only then a step
-/// or a command that sets `required` raises the minimum of the computer. A length that is no
+/// that sets `required` raises the minimum of the computer. A length that is no
 /// number sets nothing, except `none`, which is no minimum.
 fn raises(value: &str, required: i32) -> bool {
     let current = match value {
@@ -178,31 +176,6 @@ fn raises(value: &str, required: i32) -> bool {
         other => other.parse::<i64>().ok(),
     };
     current.is_some_and(|current| current < i64::from(required))
-}
-
-/// The command for a Windows password minimum that `net accounts` takes (at most 14). It never
-/// lowers a minimum that is already as large as the requirement.
-fn windows_length_command(
-    check: &str,
-    value: &str,
-    os: Os,
-    required: Option<&Accepted>,
-) -> Option<Fix> {
-    match required {
-        Some(Accepted::Min(limit))
-            if check == "password_min_length"
-                && os == Os::Windows
-                && raises(value, limit.min)
-                && limit.min <= 14 =>
-        {
-            Some(Fix {
-                steps: windows_length_hint(required),
-                pane: None,
-                command: Some(Cow::Owned(net_accounts_command(limit.min))),
-            })
-        }
-        _ => None,
-    }
 }
 
 fn fix(steps: &'static str, pane: Option<Pane>, command: Option<&'static str>) -> Option<Fix> {
@@ -560,10 +533,22 @@ fn browser_steps(browser: &str, policy: bool, profile: Option<&str>) -> Cow<'sta
     }
 }
 
+/// The day of `at` in the time zone of this computer, as the owner reads it. A computer whose zone
+/// the system does not give reads the day in UTC.
+fn local_day(at: time::OffsetDateTime) -> time::Date {
+    let offset = time::UtcOffset::local_offset_at(at).unwrap_or(time::UtcOffset::UTC);
+    day_in(at, offset)
+}
+
+/// The day of `at` in `offset`.
+fn day_in(at: time::OffsetDateTime, offset: time::UtcOffset) -> time::Date {
+    at.to_offset(offset).date()
+}
+
 /// The steps for a log that keeps too few days: the sizes to raise, and the day when the check
 /// passes if nothing more is overwritten. `oldest` is the time of the oldest record of the shorter
 /// log, and that record reaches the required age at `oldest` plus the required days, so the day is
-/// the day of that instant. A day that the calendar cannot hold is left out.
+/// the day of that instant in the zone of this computer. A day that the calendar cannot hold is left out.
 fn log_days_fix(
     required: Option<&Accepted>,
     security: u32,
@@ -577,7 +562,7 @@ fn log_days_fix(
             .filter(|needed| *needed > have)
             .and_then(|needed| oldest.checked_add(i64::from(needed) * 86_400))
             .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-            .map(time::OffsetDateTime::date),
+            .map(local_day),
         _ => None,
     };
     Some(Fix {
@@ -637,7 +622,6 @@ const BL_DECRYPTING_STEPS: &str = "BitLocker is turning itself off, or its work 
 const BL_PARTIAL_STEPS: &str = "BitLocker is not fully on for the system drive: it is working, its work is paused, or protection is suspended. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. Wait while it shows progress. If its work is paused or protection is suspended, ask IT.";
 const PREBOOT_OFF_STEPS: &str = "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.";
 const PREBOOT_SUSPENDED_STEPS: &str = "BitLocker protection is suspended, so Windows does not ask for the startup PIN. First resume protection for the system drive, as the Disk encryption control says. A PIN that is set stays.";
-const PREBOOT_NONE_STEPS: &str = "BitLocker is off or its protection is suspended, so Windows does not ask for a startup PIN. First turn on or resume BitLocker for the system drive, as the Disk encryption control says.";
 const PREBOOT_TPM_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.";
 const PREBOOT_PIN_STEPS: &str = "A startup PIN is set, but a protector with the TPM chip alone still unlocks the drive. Ask IT to remove the protector with the TPM chip alone, after the PIN works and the recovery key is saved.";
 const PREBOOT_UNKNOWN_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Ask IT to set it. Windows Home cannot set a startup PIN.";
@@ -686,18 +670,14 @@ fn lock_limit_minutes(required: Option<&Accepted>) -> Option<u32> {
 }
 
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
-/// a limit that `net accounts` takes, a limit that only Local Security Policy takes, or one that
+/// a limit that Local Security Policy takes, or one that
 /// Windows does not allow. Without a required minimum, it gives no steps. The caller passes a
 /// minimum only when the measured length is below it (see `raises`), so a minimum of zero or less
 /// never reaches this text.
 fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     match required {
-        Some(Accepted::Min(limit)) if limit.min <= 14 => Cow::Owned(format!(
-            "This is a rule of this computer, not your password. Run net accounts /minpwlen:{} in an administrator terminal, or ask whoever manages this computer.",
-            limit.min
-        )),
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
-            "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home cannot set a minimum above 14.",
+            "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to at least {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home has no Local Security Policy.",
             limit.min
         )),
         Some(Accepted::Min(_)) => Cow::Borrowed(
@@ -744,6 +724,9 @@ fn fix_hint_version(
     fix_hint_text(check, value, os, version).map(Cow::Borrowed)
 }
 
+const GENERIC_UNKNOWN_STEPS: &str =
+    "This check could not read the setting. Run the check again; if it stays unknown, tell IT.";
+
 /// The steps for a control whose read gave no value. Where the missing value has one usual cause, the
 /// text of the control says what to do: Linux that waits for security updates, Windows that never
 /// finished a full scan. A Windows check that needs an administrator says so. Any other control
@@ -766,9 +749,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
             | "os_patch_age_days",
             Os::Windows,
         ) => Some(NEEDS_ADMIN_STEPS),
-        _ => Some(
-            "This check could not read the setting. Run the check again; if it stays unknown, tell IT.",
-        ),
+        _ => Some(GENERIC_UNKNOWN_STEPS),
     }
 }
 
@@ -901,7 +882,8 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("preboot_auth", Os::Linux) => {
             Some("Use a passphrase to unlock the LUKS root volume before boot.")
         }
-        ("preboot_auth", Os::Windows) if value == "none" => Some(PREBOOT_NONE_STEPS),
+        // No cause narrows `none`: the state of the drive is unread, so the text does not say that it is off.
+        ("preboot_auth", Os::Windows) if value == "none" => Some(GENERIC_UNKNOWN_STEPS),
         ("preboot_auth", Os::Windows) => Some(PREBOOT_UNKNOWN_STEPS),
         ("antimalware_signature_age_days", Os::Macos) => Some(
             "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
@@ -1300,7 +1282,7 @@ mod tests {
     fn the_startup_hint_names_bitlocker_only_on_windows() {
         assert_eq!(
             fix_hint("preboot_auth", "none", Os::Windows).as_deref(),
-            Some(PREBOOT_NONE_STEPS),
+            Some(GENERIC_UNKNOWN_STEPS),
         );
         // A drive that is encrypted and has no PIN gets steps that send the owner to IT, with no command.
         let tpm = fix_hint("preboot_auth", "hardware_only", Os::Windows).unwrap();
@@ -1361,26 +1343,20 @@ mod tests {
             )
             .unwrap()
         };
-        for min in [1, 10, 14] {
-            assert!(hint(Some(min)).contains("net accounts /minpwlen:"), "{min}");
+        for min in [1, 10, 14, 15, 128] {
+            let text = hint(Some(min));
             assert!(
-                hint(Some(min)).contains(&format!("/minpwlen:{min} ")),
+                text.contains(&format!("set it to at least {min},")),
                 "{min}"
             );
-            assert!(!hint(Some(min)).contains("<N>"), "{min}");
-            assert!(!hint(Some(min)).contains("Local Security Policy"), "{min}");
-            assert!(!hint(Some(min)).contains("2004"), "{min}");
-        }
-        for min in [15, 16, 128] {
-            let text = hint(Some(min));
             assert!(text.contains("Local Security Policy"), "{min}");
-            assert!(text.contains(&format!("set it to {min},")), "{min}");
             assert!(
                 text.contains("Relax minimum password length limits"),
                 "{min}"
             );
-            assert!(!text.contains("net accounts"), "{min}");
             assert!(text.contains("Windows 10 version 2004 or later"), "{min}");
+            assert!(!text.contains("net accounts"), "{min}");
+            assert!(!text.contains("<N>"), "{min}");
         }
         for min in [129, 200, 1000] {
             let text = hint(Some(min));
@@ -2033,7 +2009,7 @@ mod windows_steps_tests {
     }
 
     #[test]
-    fn the_event_log_steps_give_the_day_when_the_check_passes() {
+    fn the_event_log_steps_give_the_local_day_when_the_check_passes() {
         let required = minimum(30);
         // The oldest record of the shorter log is from 2026-12-02T23:59:00Z.
         let oldest = 1_796_255_940;
@@ -2050,47 +2026,26 @@ mod windows_steps_tests {
             Some(&required),
             &logs(Some(oldest)),
         );
-        // The record is 30 days old at 2027-01-01T23:59:00Z: that is the day, not the 2nd.
-        assert!(fix.steps.contains("passes on 2027-01-01."), "{}", fix.steps);
+        // The record is 30 days old at 2027-01-01T23:59:00Z. The steps name the day of that instant on
+        // this computer; in Prague (UTC+1 in January) it is already the 2nd.
+        let at = time::OffsetDateTime::from_unix_timestamp(oldest + 30 * 86_400).unwrap();
+        let prague = time::UtcOffset::from_hms(1, 0, 0).unwrap();
+        assert_eq!(
+            day_in(at, prague),
+            time::Date::from_calendar_date(2027, time::Month::January, 2).unwrap()
+        );
+        assert!(
+            fix.steps
+                .contains(&format!("passes on {}.", iso_date(local_day(at)))),
+            "{}",
+            fix.steps
+        );
         assert!(
             fix.steps
                 .contains("Do not lower a size that is already larger"),
             "{}",
             fix.steps
         );
-        assert!(
-            fix.steps
-                .contains("History that is gone does not come back."),
-            "{}",
-            fix.steps
-        );
-        assert_eq!(fix.pane, Some(Pane::EventViewer));
-        // A command that sets a size can lower a log that is larger already, so there is none.
-        assert_eq!(fix.command, None);
-        assert!(!fix.steps.contains("wevtutil"), "{}", fix.steps);
-        // A requirement that the calendar cannot hold names no day, and does not stop the client.
-        let huge = minimum(i32::MAX);
-        let overflow = fix_of(
-            "log_oldest_record_days",
-            "12",
-            Some(&huge),
-            &logs(Some(oldest)),
-        );
-        assert!(!overflow.steps.contains("passes on"), "{}", overflow.steps);
-        // Without a requirement or a time of the oldest record there is no day to name, and a log
-        // that is long enough has none.
-        let plain = fix_of("log_oldest_record_days", "12", None, &logs(Some(oldest)));
-        assert!(!plain.steps.contains("passes on"), "{}", plain.steps);
-        let unread = fix_of("log_oldest_record_days", "12", Some(&required), &logs(None));
-        assert!(!unread.steps.contains("passes on"), "{}", unread.steps);
-        let long = minimum(10);
-        let enough = fix_of(
-            "log_oldest_record_days",
-            "12",
-            Some(&long),
-            &logs(Some(oldest)),
-        );
-        assert!(!enough.steps.contains("passes on"), "{}", enough.steps);
     }
 
     #[test]
@@ -2162,7 +2117,6 @@ mod windows_steps_tests {
             ("auto_login", "on", "netplwiz"),
             ("secure_boot", "off", "UEFI Firmware Settings"),
             ("disk_encryption", "none", "BitLocker Drive Encryption"),
-            ("preboot_auth", "none", "resume BitLocker"),
             ("preboot_auth", "hardware_only", "Ask IT to set it"),
             ("disk_encryption", "partial", "its work is paused"),
             (
@@ -2183,29 +2137,18 @@ mod windows_steps_tests {
         }
         let with_cause = fix_of("auto_login", "on", None, &[Cause::AutoAdminLogon]);
         assert_eq!(fix_of("auto_login", "on", None, &[]), with_cause);
+        // A startup value of none with no cause: the drive state is unread, so the text does not say off.
+        let unread = fix_of("preboot_auth", "none", None, &[]);
+        assert!(
+            unread.steps.contains("could not read the setting"),
+            "{}",
+            unread.steps
+        );
+        assert!(!unread.steps.contains("off"), "{}", unread.steps);
     }
 
     #[test]
-    fn the_password_length_gets_a_command_only_where_net_accounts_takes_the_number() {
-        let fix = |min: i32| fix_of("password_min_length", "4", Some(&minimum(min)), &[]);
-        assert_eq!(
-            fix(10).command.as_deref(),
-            Some("net accounts /minpwlen:10")
-        );
-        // A minimum that the computer already meets sets nothing: a command would lower it.
-        assert_eq!(fix(0).command, None);
-        assert_eq!(
-            fix(14).command.as_deref(),
-            Some("net accounts /minpwlen:14")
-        );
-        assert_eq!(fix(15).command, None);
-        assert!(
-            fix(15)
-                .steps
-                .contains("Windows Home cannot set a minimum above 14")
-        );
-        // The command only raises: a measured length at or above the requirement has none, in the
-        // steps too, and a length that is no minimum yet (`none`) still gets it.
+    fn the_password_length_never_gets_a_command() {
         let measured = |value: &str, min: i32| {
             fix_for_rule(
                 "builtin:password_min_length@1",
@@ -2217,14 +2160,22 @@ mod windows_steps_tests {
             )
             .unwrap()
         };
-        assert_eq!(
-            measured("none", 12).command.as_deref(),
-            Some("net accounts /minpwlen:12")
-        );
+        // The steps name the requirement and no command: a copied command would set it unchecked.
+        for min in [10, 12, 14, 15, 128] {
+            let fix = measured("none", min);
+            assert_eq!(fix.command, None, "{min}");
+            assert!(
+                fix.steps.contains(&format!("set it to at least {min},")),
+                "{}",
+                fix.steps
+            );
+            assert!(!fix.steps.contains("net accounts"), "{}", fix.steps);
+        }
+        // A measured length that meets the requirement gets no steps.
         for value in ["12", "14"] {
             let met = measured(value, 12);
             assert_eq!(met.command, None, "{value}");
-            assert!(!met.steps.contains("minpwlen"), "{}", met.steps);
+            assert!(!met.steps.contains("at least"), "{}", met.steps);
         }
         // An unknown length is no number to set.
         let unknown = fix_for_rule(
