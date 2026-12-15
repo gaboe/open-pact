@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::exec::run_status;
+use super::{Cause, Reading};
 
 #[derive(Deserialize)]
 struct BlockTree {
@@ -42,17 +43,21 @@ impl Unlock {
     }
 }
 
-pub fn preboot_auth() -> ControlValue {
+pub fn preboot_auth_reading() -> Reading {
+    let unknown = |causes: Vec<Cause>| Reading {
+        value: Unlock::Unknown.value(),
+        causes,
+    };
     let Ok(cmdline) = std::fs::read("/proc/cmdline") else {
-        return Unlock::Unknown.value();
+        return unknown(Vec::new());
     };
     if kernel_cmdline_result(&cmdline).is_some() {
-        return Unlock::Unknown.value();
+        return unknown(vec![Cause::LuksInKernelCmdline]);
     }
     let crypttab = match std::fs::read_to_string("/etc/crypttab") {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Ok(crypttab) => crypttab,
-        Err(_) => return Unlock::Unknown.value(),
+        Err(_) => return unknown(Vec::new()),
     };
     let config = BootConfig::parse(&crypttab);
     let Some(output) = run_status(
@@ -66,17 +71,72 @@ pub fn preboot_auth() -> ControlValue {
         ],
     )
     .filter(|r| r.success) else {
-        return Unlock::Unknown.value();
+        return unknown(Vec::new());
     };
-    inspect_tree(&output.text, |device, mapping| {
+    let root = is_root();
+    let mut needs_admin = false;
+    let mut kinds = Vec::new();
+    let unlock = inspect_tree(&output.text, |device, mapping| {
         let metadata = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device])
             .filter(|r| r.success);
+        match &metadata {
+            None => needs_admin |= !root,
+            Some(found) => kinds.extend(hardware_kind(&found.text)),
+        }
         unlock_from(
             config.key(mapping),
             metadata.as_ref().map(|r| r.text.as_str()),
         )
-    })
-    .value()
+    });
+    Reading {
+        value: unlock.value(),
+        causes: unlock_causes(unlock, &kinds, config.try_empty_password(), needs_admin),
+    }
+}
+
+/// The facts that explain the boot unlock: why no passphrase is asked, or why the unlock is not read.
+fn unlock_causes(unlock: Unlock, kinds: &[&str], try_empty: bool, needs_admin: bool) -> Vec<Cause> {
+    match unlock {
+        Unlock::None => vec![Cause::NoLuks],
+        Unlock::Hardware => vec![Cause::HardwareKeyOnly {
+            source: kinds
+                .first()
+                .copied()
+                .unwrap_or("TPM2, FIDO2 or Clevis")
+                .to_owned(),
+        }],
+        Unlock::Unknown => {
+            let mut causes = Vec::new();
+            if try_empty {
+                causes.push(Cause::TryEmptyPassword);
+            }
+            if needs_admin {
+                causes.push(Cause::NeedsAdmin);
+            }
+            causes
+        }
+        Unlock::Secret => Vec::new(),
+    }
+}
+
+/// The hardware key of a LUKS device, from the token types in its metadata.
+fn hardware_kind(text: &str) -> Option<&'static str> {
+    let metadata: Value = serde_json::from_str(text).ok()?;
+    metadata
+        .get("tokens")?
+        .as_object()?
+        .values()
+        .find_map(|token| match token.get("type")?.as_str()? {
+            "systemd-tpm2" => Some("TPM2"),
+            "systemd-fido2" => Some("FIDO2"),
+            "clevis" => Some("Clevis"),
+            _ => None,
+        })
+}
+
+/// Whether the run has root. A LUKS header needs root to read on most systems.
+fn is_root() -> bool {
+    run_status("id", &["-u"]).is_some_and(|r| r.success && r.text.trim() == "0")
 }
 
 /// `cryptsetup_json` is None when the cryptsetup call failed. Then the tokens are unknown, so the
@@ -297,6 +357,16 @@ impl<'a> BootConfig<'a> {
             });
         }
         Self { devices }
+    }
+
+    /// Whether a crypttab entry tries an empty passphrase before it asks for one.
+    fn try_empty_password(&self) -> bool {
+        self.devices.iter().any(|device| {
+            device
+                .options
+                .as_ref()
+                .is_some_and(|o| o.try_empty_password)
+        })
     }
 
     fn key(&self, mapping: &str) -> BootKey<'a> {
@@ -729,5 +799,60 @@ mod crypttab_tests {
         ] {
             assert_eq!(parse_crypttab(line, "root"), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_cause_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_root_or_swap_is_no_luks_and_a_hardware_key_names_its_source() {
+        assert_eq!(
+            unlock_causes(Unlock::None, &[], false, false),
+            vec![Cause::NoLuks]
+        );
+        assert_eq!(
+            unlock_causes(Unlock::Hardware, &["FIDO2"], false, false),
+            vec![Cause::HardwareKeyOnly {
+                source: "FIDO2".into()
+            }]
+        );
+        assert_eq!(
+            unlock_causes(Unlock::Hardware, &[], false, false),
+            vec![Cause::HardwareKeyOnly {
+                source: "TPM2, FIDO2 or Clevis".into()
+            }]
+        );
+        assert!(unlock_causes(Unlock::Secret, &[], false, false).is_empty());
+    }
+
+    #[test]
+    fn an_unread_unlock_names_the_empty_passphrase_and_the_missing_rights() {
+        assert_eq!(
+            unlock_causes(Unlock::Unknown, &[], true, true),
+            vec![Cause::TryEmptyPassword, Cause::NeedsAdmin]
+        );
+        assert!(unlock_causes(Unlock::Unknown, &[], false, false).is_empty());
+    }
+
+    #[test]
+    fn the_hardware_source_comes_from_the_token_type() {
+        let token = |kind: &str| format!(r#"{{"tokens":{{"0":{{"type":"{kind}"}}}}}}"#);
+        assert_eq!(hardware_kind(&token("systemd-tpm2")), Some("TPM2"));
+        assert_eq!(hardware_kind(&token("systemd-fido2")), Some("FIDO2"));
+        assert_eq!(hardware_kind(&token("clevis")), Some("Clevis"));
+        assert_eq!(hardware_kind(&token("unknown-type")), None);
+        assert_eq!(hardware_kind(r#"{"tokens":{}}"#), None);
+        assert_eq!(hardware_kind("not json"), None);
+    }
+
+    #[test]
+    fn a_crypttab_empty_passphrase_entry_is_seen_in_the_config() {
+        assert!(
+            BootConfig::parse("root UUID=fictional none try-empty-password=yes")
+                .try_empty_password()
+        );
+        assert!(!BootConfig::parse("root UUID=fictional none luks").try_empty_password());
     }
 }

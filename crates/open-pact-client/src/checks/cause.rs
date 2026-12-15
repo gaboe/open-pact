@@ -50,6 +50,40 @@ pub enum Cause {
     DistroEnded { release: String },
     /// Linux: the client has no support-end table for the distribution `id`.
     DistroNotChecked { id: String },
+    /// Linux boot unlock: a device with the root or swap has no LUKS layer, so no passphrase is asked.
+    NoLuks,
+    /// Linux boot unlock: only a hardware key opens the root volume at boot. `source` names it.
+    HardwareKeyOnly { source: String },
+    /// Linux boot unlock: the kernel command line names a LUKS device, so the unlock is not read.
+    LuksInKernelCmdline,
+    /// Linux boot unlock: crypttab tries an empty passphrase at boot, so the unlock is not read.
+    TryEmptyPassword,
+    /// Linux updates: the automatic update unit `unit` is not turned on.
+    UpdateTimerOff { unit: String },
+    /// Linux updates: the unit `unit` downloads updates and does not install them.
+    UpdatesDownloadOnly { unit: String },
+    /// Linux antivirus: ClamAV has no virus database.
+    ClamavNoDatabase,
+    /// Linux antivirus: the newest ClamAV virus database is from `date` (YYYY-MM-DD).
+    ClamavDatabaseFrom { date: String },
+    /// A browser has Safe Browsing turned off in `profile`. `policy` is true when a policy file sets it.
+    BrowserOff {
+        browser: String,
+        profile: String,
+        policy: bool,
+    },
+    /// The client cannot read the Safe Browsing setting of `browser`.
+    BrowserUnreadable { browser: String },
+    /// A browser that the client does not read. `browser` names its packaging: "Flatpak" or "Snap".
+    SandboxedBrowser { browser: String },
+    /// The client finds no browser in the places it reads.
+    NoBrowser,
+    /// The oldest journal entry that this account can read is from `date` (YYYY-MM-DD).
+    JournalOldest { date: String },
+    /// The account that works at this computer is in an administrator group.
+    AdminAccount,
+    /// The computer was last started on `date` (YYYY-MM-DD).
+    BootedAt { date: String },
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -119,6 +153,68 @@ impl fmt::Display for Cause {
             Cause::DistroNotChecked { id } => {
                 write!(f, "The client does not check the support end of {id}.")
             }
+            Cause::NoLuks => f.write_str(
+                "A device with the root or swap has no LUKS encryption, so no passphrase is asked at boot.",
+            ),
+            Cause::HardwareKeyOnly { source } => write!(
+                f,
+                "Only a {source} key unlocks the root volume at boot, so no passphrase is asked."
+            ),
+            Cause::LuksInKernelCmdline => f.write_str(
+                "The kernel command line names a LUKS device, so the client cannot read how it unlocks.",
+            ),
+            Cause::TryEmptyPassword => f.write_str(
+                "The crypttab entry tries an empty passphrase at boot, so the client cannot read how it unlocks.",
+            ),
+            Cause::UpdateTimerOff { unit } => {
+                write!(f, "The automatic update timer {unit} is not turned on.")
+            }
+            Cause::UpdatesDownloadOnly { unit } => {
+                write!(f, "{unit} downloads updates but does not install them.")
+            }
+            Cause::ClamavNoDatabase => {
+                f.write_str("ClamAV has no virus database on this computer.")
+            }
+            Cause::ClamavDatabaseFrom { date } => {
+                write!(f, "The ClamAV virus database is from {date}.")
+            }
+            Cause::BrowserOff {
+                browser,
+                profile,
+                policy: true,
+            } => write!(
+                f,
+                "A policy turns Safe Browsing off in {browser}, profile {profile}."
+            ),
+            Cause::BrowserOff {
+                browser,
+                profile,
+                policy: false,
+            } => write!(
+                f,
+                "Safe Browsing is turned off in {browser}, profile {profile}."
+            ),
+            Cause::BrowserUnreadable { browser } => write!(
+                f,
+                "The client cannot read the Safe Browsing setting of {browser}."
+            ),
+            Cause::SandboxedBrowser { browser } => write!(
+                f,
+                "A browser installed as a {browser} app is not read by the client."
+            ),
+            Cause::NoBrowser => {
+                f.write_str("The client finds no browser in the places it reads.")
+            }
+            Cause::JournalOldest { date } => write!(
+                f,
+                "The oldest journal entry that this account can read is from {date}."
+            ),
+            Cause::AdminAccount => f.write_str(
+                "The account that works at this computer is in an administrator group.",
+            ),
+            Cause::BootedAt { date } => {
+                write!(f, "The computer was last started on {date}.")
+            }
             Cause::Other => Ok(()),
         }
     }
@@ -158,6 +254,46 @@ impl Cause {
             Cause::DistroNotChecked {
                 id: "debian".into(),
             },
+            Cause::NoLuks,
+            Cause::HardwareKeyOnly {
+                source: "TPM2".into(),
+            },
+            Cause::LuksInKernelCmdline,
+            Cause::TryEmptyPassword,
+            Cause::UpdateTimerOff {
+                unit: "apt-daily-upgrade.timer".into(),
+            },
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf-automatic-install.timer".into(),
+            },
+            Cause::ClamavNoDatabase,
+            Cause::ClamavDatabaseFrom {
+                date: "2026-12-01".into(),
+            },
+            Cause::BrowserOff {
+                browser: "Google Chrome".into(),
+                profile: "Default".into(),
+                policy: false,
+            },
+            Cause::BrowserOff {
+                browser: "Google Chrome".into(),
+                profile: "Default".into(),
+                policy: true,
+            },
+            Cause::BrowserUnreadable {
+                browser: "Chromium".into(),
+            },
+            Cause::SandboxedBrowser {
+                browser: "Flatpak".into(),
+            },
+            Cause::NoBrowser,
+            Cause::JournalOldest {
+                date: "2026-11-01".into(),
+            },
+            Cause::AdminAccount,
+            Cause::BootedAt {
+                date: "2026-12-01".into(),
+            },
             Cause::Other,
         ]
     }
@@ -169,6 +305,12 @@ pub(crate) fn lock_policy_command(secs: u64) -> String {
     format!(
         r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d {secs} /f"#
     )
+}
+
+/// The command that adds a passphrase to the root volume, for an administrator terminal. The app
+/// shows and copies it; it never runs it.
+pub(crate) fn cryptenroll_command() -> &'static str {
+    "sudo systemd-cryptenroll --password <device>"
 }
 
 /// The command that starts ClamAV's service, for an administrator terminal. The app shows it and
@@ -216,16 +358,33 @@ mod tests {
             Cause::AutoLoginOn => 16,
             Cause::DistroEnded { .. } => 17,
             Cause::DistroNotChecked { .. } => 18,
-            Cause::Other => 19,
+            Cause::NoLuks => 19,
+            Cause::HardwareKeyOnly { .. } => 20,
+            Cause::LuksInKernelCmdline => 21,
+            Cause::TryEmptyPassword => 22,
+            Cause::UpdateTimerOff { .. } => 23,
+            Cause::UpdatesDownloadOnly { .. } => 24,
+            Cause::ClamavNoDatabase => 25,
+            Cause::ClamavDatabaseFrom { .. } => 26,
+            Cause::BrowserOff { .. } => 27,
+            Cause::BrowserUnreadable { .. } => 28,
+            Cause::SandboxedBrowser { .. } => 29,
+            Cause::NoBrowser => 30,
+            Cause::JournalOldest { .. } => 31,
+            Cause::AdminAccount => 32,
+            Cause::BootedAt { .. } => 33,
+            Cause::Other => 34,
         }
     }
 
+    /// The number of variants, `Other` included.
+    const VARIANTS: usize = 35;
+
     #[test]
     fn every_cause_has_one_example() {
-        let places: Vec<usize> = Cause::examples().iter().map(place).collect();
-        assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
-        // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 20);
+        let places: std::collections::BTreeSet<usize> =
+            Cause::examples().iter().map(place).collect();
+        assert_eq!(places, (0..VARIANTS).collect());
     }
 
     #[test]

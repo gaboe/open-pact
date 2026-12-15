@@ -1813,6 +1813,146 @@ const LIBRARY: &[(&str, &str)] = &[
         "Přejděte na vydání, které ještě dostává bezpečnostní aktualizace. Ubuntu: spusťte 'sudo do-release-upgrade'. Fedora: postupujte podle průvodce upgradem Fedory, nebo se zeptejte IT.",
     ),
     (
+        "A device with the root or swap has no LUKS encryption, so no passphrase is asked at boot.",
+        "Zařízení s kořenovým systémem nebo odkládacím prostorem nemá šifrování LUKS, takže se při startu nežádá heslo.",
+    ),
+    (
+        "Only a {} key unlocks the root volume at boot, so no passphrase is asked.",
+        "Při startu odemyká kořenový svazek jen klíč {} a heslo se nežádá.",
+    ),
+    (
+        "The kernel command line names a LUKS device, so the client cannot read how it unlocks.",
+        "Příkazový řádek jádra jmenuje zařízení LUKS, takže klient nemůže přečíst, jak se odemyká.",
+    ),
+    (
+        "The crypttab entry tries an empty passphrase at boot, so the client cannot read how it unlocks.",
+        "Záznam v /etc/crypttab zkouší při startu prázdné heslo, takže klient nemůže přečíst, jak se odemyká.",
+    ),
+    (
+        "The automatic update timer {} is not turned on.",
+        "Časovač automatických aktualizací {} není zapnutý.",
+    ),
+    (
+        "{} downloads updates but does not install them.",
+        "{} stahuje aktualizace, ale neinstaluje je.",
+    ),
+    (
+        "ClamAV has no virus database on this computer.",
+        "ClamAV na tomto počítači nemá virovou databázi.",
+    ),
+    (
+        "The ClamAV virus database is from {}.",
+        "Virová databáze ClamAV je z {}.",
+    ),
+    (
+        "A policy turns Safe Browsing off in {}, profile {}.",
+        "Zásada vypíná Bezpečné prohlížení v {}, profil {}.",
+    ),
+    (
+        "Safe Browsing is turned off in {}, profile {}.",
+        "Bezpečné prohlížení je v {} vypnuté, profil {}.",
+    ),
+    (
+        "The client cannot read the Safe Browsing setting of {}.",
+        "Klient nemůže přečíst nastavení Bezpečného prohlížení v {}.",
+    ),
+    (
+        "A browser installed as a {} app is not read by the client.",
+        "Prohlížeč nainstalovaný jako aplikace {} klient nečte.",
+    ),
+    (
+        "The client finds no browser in the places it reads.",
+        "Klient nenajde prohlížeč na místech, která čte.",
+    ),
+    (
+        "The oldest journal entry that this account can read is from {}.",
+        "Nejstarší záznam deníku, který tento účet může číst, je z {}.",
+    ),
+    (
+        "The account that works at this computer is in an administrator group.",
+        "Účet, který na tomto počítači pracuje, je ve skupině správců.",
+    ),
+    (
+        "The computer was last started on {}.",
+        "Počítač byl naposledy spuštěn {}.",
+    ),
+    (
+        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.",
+        "Zašifrujte kořenový svazek pomocí LUKS. Obvykle je k tomu potřeba nová instalace nebo podporovaný převodní nástroj. Potom přidejte heslo, které se žádá při startu. Než změníte disk, který drží firemní data, zeptejte se IT.",
+    ),
+    (
+        "Add a passphrase that is asked at boot, next to the hardware key. Replace <device> in the command with the root volume, for example /dev/sda3 (find it with lsblk), then follow the prompts of the command.",
+        "Přidejte heslo, které se žádá při startu, vedle hardwarového klíče. V příkazu nahraďte <device> kořenovým svazkem, například /dev/sda3 (najdete ho výpisem lsblk), a potom postupujte podle výzev příkazu.",
+    ),
+    (
+        "The kernel command line names a LUKS device, so the client cannot read the unlock method. Ask IT which key unlocks the root volume, and whether the boot options must name it.",
+        "Příkazový řádek jádra jmenuje zařízení LUKS, takže klient nemůže přečíst způsob odemykání. Zeptejte se IT, který klíč odemyká kořenový svazek, a zda je třeba ho v bootovacích volbách uvádět.",
+    ),
+    (
+        "Remove try-empty-password from the entry of the root volume in /etc/crypttab, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.",
+        "Odeberte try-empty-password z řádku kořenového svazku v /etc/crypttab a potom přidejte heslo, které se žádá při startu. Než změníte nastavení startu, zeptejte se IT.",
+    ),
+    (
+        "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.",
+        "Zapněte automatickou instalaci bezpečnostních aktualizací. Ubuntu: spusťte 'sudo apt install unattended-upgrades' a poté 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: v sekci [commands] souboru /etc/dnf/automatic.conf nastavte apply_updates = yes a poté spusťte 'sudo systemctl enable --now dnf-automatic-install.timer'.",
+    ),
+    (
+        "Install ClamAV and load its virus database. Ubuntu: run 'sudo apt install clamav' and then 'sudo freshclam'. Fedora: run 'sudo dnf install clamav clamav-update' and then 'sudo freshclam'.",
+        "Nainstalujte ClamAV a načtěte jeho virovou databázi. Ubuntu: spusťte 'sudo apt install clamav' a poté 'sudo freshclam'. Fedora: spusťte 'sudo dnf install clamav clamav-update' a poté 'sudo freshclam'.",
+    ),
+    (
+        "Update the ClamAV virus database: run 'sudo freshclam'. If it fails, check that this computer can reach the ClamAV mirrors, or ask IT.",
+        "Aktualizujte virovou databázi ClamAV: spusťte 'sudo freshclam'. Pokud to selže, ověřte, že tento počítač dosáhne na zrcadla ClamAV, nebo se zeptejte IT.",
+    ),
+    (
+        "Turn on Safe Browsing in the browser named above. Chrome or Chromium: Settings > Privacy and security > Security, choose Standard protection. Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection, turn on the blocks. Ask IT if a policy blocks the change.",
+        "Zapněte Bezpečné prohlížení v prohlížeči uvedeném výše. Chrome nebo Chromium: Nastavení > Ochrana soukromí a zabezpečení > Zabezpečení, zvolte Standardní ochrana. Firefox: Nastavení > Soukromí a zabezpečení > Ochrana před klamavým obsahem a nebezpečným softwarem, zapněte blokování. Pokud změnu blokuje zásada, zeptejte se IT.",
+    ),
+    (
+        "A policy turns Safe Browsing off in the browser named above. The client cannot change a policy. Ask IT.",
+        "Zásada vypíná Bezpečné prohlížení v prohlížeči uvedeném výše. Klient zásadu změnit nemůže. Zeptejte se IT.",
+    ),
+    (
+        "The client cannot read the settings of this browser. Close the browser, run the check again, and if it stays unknown, tell IT.",
+        "Klient nemůže přečíst nastavení tohoto prohlížeče. Zavřete prohlížeč, spusťte kontrolu znovu, a pokud zůstane neznámá, řekněte to IT.",
+    ),
+    (
+        "Flatpak and snap browsers are not read. Use the browser from the system packages, or tell IT.",
+        "Prohlížeče ve formátu Flatpak a snap se nečtou. Použijte prohlížeč ze systémových balíčků, nebo řekněte IT.",
+    ),
+    (
+        "The client reads Chrome, Chromium and Firefox in the system locations. Install one of them from the system packages, or tell IT.",
+        "Klient čte Chrome, Chromium a Firefox na systémových místech. Nainstalujte jeden z nich ze systémových balíčků, nebo řekněte IT.",
+    ),
+    (
+        "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.",
+        "Uchovávejte deník déle: zvyšte SystemMaxUse v /etc/systemd/journald.conf a poté spusťte 'sudo systemctl restart systemd-journald'. Zeptejte se IT, jakou nejdelší historii chce.",
+    ),
+    (
+        "Let this account read the whole system journal: run 'sudo usermod -aG systemd-journal $USER', then sign out and sign in again. Ask IT if this account must not get that access.",
+        "Umožněte tomuto účtu číst celý systémový deník: spusťte 'sudo usermod -aG systemd-journal $USER' a poté se odhlaste a znovu přihlaste. Pokud tento účet takový přístup nesmí mít, zeptejte se IT.",
+    ),
+    (
+        "Run the client as root, for example with sudo, so that it can read this value. Ask IT if the check must run as a standard user.",
+        "Spusťte klienta jako root, například přes sudo, aby mohl tuto hodnotu přečíst. Pokud kontrola musí běžet jako běžný uživatel, zeptejte se IT.",
+    ),
+    (
+        "Shorten the time before the screen locks. GNOME: Settings > Power, set Blank Screen to a short time, and Settings > Privacy > Screen Lock, set Lock Delay to a short time. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.",
+        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: Nastavení > Napájení, nastavte Vypnutí obrazovky na krátkou dobu, a Nastavení > Soukromí > Zamykání obrazovky, nastavte Prodlevu zamknutí na krátkou dobu. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. Ask IT if the login setup is managed.",
+        "Vypněte automatické přihlašování. GNOME: Nastavení > Uživatelé, odemkněte a nastavte Automatické přihlášení na Vypnuto. KDE: Nastavení systému > Přihlašovací obrazovka (SDDM), a zrušte uživatele pro automatické přihlášení. Pokud je přihlašování spravované, zeptejte se IT.",
+    ),
+    (
+        "This account is an administrator. Ask IT whether it should work with a standard account.",
+        "Tento účet je správce. Zeptejte se IT, zda má s tímto počítačem pracovat přes běžný účet.",
+    ),
+    (
+        "Restart this computer, then run the check again. Some updates need a restart.",
+        "Restartujte tento počítač a potom kontrolu spusťte znovu. Některé aktualizace vyžadují restart.",
+    ),
+    (
         "Only a check that runs as an administrator can read this value. This check ran without those rights.",
         "Tuto hodnotu může přečíst jen kontrola spuštěná jako správce. Tato kontrola běžela bez těchto práv.",
     ),

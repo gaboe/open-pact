@@ -268,12 +268,15 @@ const MACOS: Registry = &[
 
 #[cfg(any(target_os = "linux", test))]
 const LINUX: Registry = &[
-    ("os_auto_updates", ignore_input!(linux_v3::os_auto_updates)),
+    (
+        "os_auto_updates",
+        reading!(linux_v3::os_auto_updates_reading),
+    ),
     // Linux cannot prove on-access scanning, so the control stays registered and reports unknown.
     ("antimalware_realtime", ignore_input!(common::unknown)),
     ("antimalware_active_threats", ignore_input!(common::unknown)),
-    ("work_account", ignore_input!(linux_v3::work_account)),
-    ("uptime_days", ignore_input!(linux_v3::uptime_days)),
+    ("work_account", reading!(linux_v3::work_account_reading)),
+    ("uptime_days", reading!(linux_v3::uptime_days_reading)),
     ("disk_encryption", reading!(linux::disk_encryption_reading)),
     ("firewall", reading!(linux::firewall_reading)),
     ("sip_enabled", ignore_input!(common::not_applicable)),
@@ -293,19 +296,19 @@ const LINUX: Registry = &[
         "antimalware_active",
         reading!(linux::antimalware_active_reading),
     ),
-    ("preboot_auth", ignore_input!(linux_luks::preboot_auth)),
+    ("preboot_auth", reading!(linux_luks::preboot_auth_reading)),
     (
         "antimalware_signature_age_days",
-        ignore_input!(linux_v3::antimalware_signature_age_days),
+        reading!(linux_v3::antimalware_signature_age_days_reading),
     ),
     (
         "antimalware_full_scan_age_days",
         ignore_input!(common::unknown),
     ),
-    ("web_protection", ignore_input!(|| browsers::linux().into())),
+    ("web_protection", reading!(browsers::linux_reading)),
     (
         "log_oldest_record_days",
-        ignore_input!(linux_v3::log_oldest_record_days),
+        reading!(linux_v3::log_oldest_record_days_reading),
     ),
     ("process_audit", ignore_input!(common::not_applicable)),
     ("remote_wipe", ignore_input!(common::not_applicable)),
@@ -461,11 +464,13 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("password_min_length", macos_v3::password_min_length),
     ];
     const LINUX: LegacyRegistry = &[
-        ("os_auto_updates", linux_v3::os_auto_updates),
+        ("os_auto_updates", || {
+            linux_v3::os_auto_updates_reading().value
+        }),
         ("antimalware_realtime", common::unknown),
         ("antimalware_active_threats", common::unknown),
-        ("work_account", linux_v3::work_account),
-        ("uptime_days", linux_v3::uptime_days),
+        ("work_account", || linux_v3::work_account_reading().value),
+        ("uptime_days", || linux_v3::uptime_days_reading().value),
         ("disk_encryption", || linux::disk_encryption_reading().value),
         ("firewall", || linux::firewall_reading().value),
         ("sip_enabled", common::not_applicable),
@@ -479,14 +484,15 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("antimalware_active", || {
             linux::antimalware_active_reading().value
         }),
-        ("preboot_auth", linux_luks::preboot_auth),
-        (
-            "antimalware_signature_age_days",
-            linux_v3::antimalware_signature_age_days,
-        ),
+        ("preboot_auth", || linux_luks::preboot_auth_reading().value),
+        ("antimalware_signature_age_days", || {
+            linux_v3::antimalware_signature_age_days_reading().value
+        }),
         ("antimalware_full_scan_age_days", common::unknown),
-        ("web_protection", || browsers::linux().into()),
-        ("log_oldest_record_days", linux_v3::log_oldest_record_days),
+        ("web_protection", || browsers::linux_reading().value),
+        ("log_oldest_record_days", || {
+            linux_v3::log_oldest_record_days_reading().value
+        }),
         ("process_audit", common::not_applicable),
         ("remote_wipe", common::not_applicable),
         ("powershell_logging", common::not_applicable),

@@ -3341,6 +3341,16 @@ mod cause_words_tests {
             ("firewall", "unknown", Os::Linux),
             ("antimalware_active", "no", Os::Linux),
             ("os_supported", "no", Os::Linux),
+            ("preboot_auth", "unknown", Os::Linux),
+            ("os_auto_updates", "off", Os::Linux),
+            ("antimalware_signature_age_days", "unknown", Os::Linux),
+            ("web_protection", "off", Os::Linux),
+            ("web_protection", "unknown", Os::Linux),
+            ("log_oldest_record_days", "unknown", Os::Linux),
+            ("log_oldest_record_days", "5", Os::Linux),
+            ("auto_login", "on", Os::Linux),
+            ("uptime_days", "3", Os::Linux),
+            ("work_account", "admin", Os::Linux),
         ];
         for (check, value, os) in cases {
             let rule = format!("builtin:{check}@2");

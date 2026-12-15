@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, Pane, clamav_enable_command, lock_policy_command};
+use super::cause::{Cause, Pane, clamav_enable_command, cryptenroll_command, lock_policy_command};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -29,7 +29,34 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("powershell_logging", &["on", "n/a"]),
     ("log_cleared", &["null", "n/a"]),
     ("password_min_length", &[]),
+    ("work_account", &["standard"]),
+    ("uptime_days", &[]),
 ];
+
+/// The steps for a Linux value that needs root or a group that the run did not have.
+const LINUX_NEEDS_ADMIN_STEPS: &str = "Run the client as root, for example with sudo, so that it can read this value. Ask IT if the check must run as a standard user.";
+/// The steps for the journal that the account cannot read in full.
+const JOURNAL_GROUP_STEPS: &str = "Let this account read the whole system journal: run 'sudo usermod -aG systemd-journal $USER', then sign out and sign in again. Ask IT if this account must not get that access.";
+const NO_LUKS_STEPS: &str = "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.";
+const HARDWARE_ONLY_STEPS: &str = "Add a passphrase that is asked at boot, next to the hardware key. Replace <device> in the command with the root volume, for example /dev/sda3 (find it with lsblk), then follow the prompts of the command.";
+const LUKS_CMDLINE_STEPS: &str = "The kernel command line names a LUKS device, so the client cannot read the unlock method. Ask IT which key unlocks the root volume, and whether the boot options must name it.";
+const TRY_EMPTY_STEPS: &str = "Remove try-empty-password from the entry of the root volume in /etc/crypttab, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.";
+const AUTO_UPDATE_STEPS: &str = "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.";
+const CLAMAV_INSTALL_STEPS: &str = "Install ClamAV and load its virus database. Ubuntu: run 'sudo apt install clamav' and then 'sudo freshclam'. Fedora: run 'sudo dnf install clamav clamav-update' and then 'sudo freshclam'.";
+const FRESHCLAM_STEPS: &str = "Update the ClamAV virus database: run 'sudo freshclam'. If it fails, check that this computer can reach the ClamAV mirrors, or ask IT.";
+const SAFE_BROWSING_OFF_STEPS: &str = "Turn on Safe Browsing in the browser named above. Chrome or Chromium: Settings > Privacy and security > Security, choose Standard protection. Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection, turn on the blocks. Ask IT if a policy blocks the change.";
+const POLICY_OFF_STEPS: &str = "A policy turns Safe Browsing off in the browser named above. The client cannot change a policy. Ask IT.";
+const BROWSER_UNREADABLE_STEPS: &str = "The client cannot read the settings of this browser. Close the browser, run the check again, and if it stays unknown, tell IT.";
+const SANDBOXED_BROWSER_STEPS: &str =
+    "Flatpak and snap browsers are not read. Use the browser from the system packages, or tell IT.";
+const NO_BROWSER_STEPS: &str = "The client reads Chrome, Chromium and Firefox in the system locations. Install one of them from the system packages, or tell IT.";
+const JOURNAL_SIZE_STEPS: &str = "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.";
+const LOCK_DELAY_STEPS: &str = "Shorten the time before the screen locks. GNOME: Settings > Power, set Blank Screen to a short time, and Settings > Privacy > Screen Lock, set Lock Delay to a short time. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.";
+const AUTO_LOGIN_STEPS: &str = "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. Ask IT if the login setup is managed.";
+const ADMIN_ACCOUNT_STEPS: &str =
+    "This account is an administrator. Ask IT whether it should work with a standard account.";
+const RESTART_STEPS: &str =
+    "Restart this computer, then run the check again. Some updates need a restart.";
 
 /// What an owner does to fix a value that fails: the steps in English, which an app words in its
 /// language, and what the app can add to them.
@@ -157,6 +184,107 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             steps: Cow::Borrowed(
                 "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
             ),
+            pane: None,
+            command: None,
+        }),
+        (_, Os::Linux, Cause::NeedsAdmin) if check == "log_oldest_record_days" => Some(Fix {
+            steps: Cow::Borrowed(JOURNAL_GROUP_STEPS),
+            pane: None,
+            command: None,
+        }),
+        (_, Os::Linux, Cause::NeedsAdmin) => Some(Fix {
+            steps: Cow::Borrowed(LINUX_NEEDS_ADMIN_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("screen_lock", Os::Linux, Cause::LockAfter { .. }) => Some(Fix {
+            steps: Cow::Borrowed(LOCK_DELAY_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("auto_login", Os::Linux, Cause::AutoLoginOn) => Some(Fix {
+            steps: Cow::Borrowed(AUTO_LOGIN_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("preboot_auth", Os::Linux, Cause::NoLuks) => Some(Fix {
+            steps: Cow::Borrowed(NO_LUKS_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("preboot_auth", Os::Linux, Cause::HardwareKeyOnly { .. }) => Some(Fix {
+            steps: Cow::Borrowed(HARDWARE_ONLY_STEPS),
+            pane: None,
+            command: Some(Cow::Borrowed(cryptenroll_command())),
+        }),
+        ("preboot_auth", Os::Linux, Cause::LuksInKernelCmdline) => Some(Fix {
+            steps: Cow::Borrowed(LUKS_CMDLINE_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("preboot_auth", Os::Linux, Cause::TryEmptyPassword) => Some(Fix {
+            steps: Cow::Borrowed(TRY_EMPTY_STEPS),
+            pane: None,
+            command: None,
+        }),
+        (
+            "os_auto_updates",
+            Os::Linux,
+            Cause::UpdateTimerOff { .. } | Cause::UpdatesDownloadOnly { .. },
+        ) => Some(Fix {
+            steps: Cow::Borrowed(AUTO_UPDATE_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("antimalware_signature_age_days", Os::Linux, Cause::ClamavNoDatabase) => Some(Fix {
+            steps: Cow::Borrowed(CLAMAV_INSTALL_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("antimalware_signature_age_days", Os::Linux, Cause::ClamavDatabaseFrom { .. }) => {
+            Some(Fix {
+                steps: Cow::Borrowed(FRESHCLAM_STEPS),
+                pane: None,
+                command: Some(Cow::Borrowed("sudo freshclam")),
+            })
+        }
+        ("web_protection", Os::Linux, Cause::BrowserOff { policy: true, .. }) => Some(Fix {
+            steps: Cow::Borrowed(POLICY_OFF_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("web_protection", Os::Linux, Cause::BrowserOff { policy: false, .. }) => Some(Fix {
+            steps: Cow::Borrowed(SAFE_BROWSING_OFF_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("web_protection", Os::Linux, Cause::BrowserUnreadable { .. }) => Some(Fix {
+            steps: Cow::Borrowed(BROWSER_UNREADABLE_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("web_protection", Os::Linux, Cause::SandboxedBrowser { .. }) => Some(Fix {
+            steps: Cow::Borrowed(SANDBOXED_BROWSER_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("web_protection", Os::Linux, Cause::NoBrowser) => Some(Fix {
+            steps: Cow::Borrowed(NO_BROWSER_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("log_oldest_record_days", Os::Linux, Cause::JournalOldest { .. }) => Some(Fix {
+            steps: Cow::Borrowed(JOURNAL_SIZE_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("work_account", _, Cause::AdminAccount) => Some(Fix {
+            steps: Cow::Borrowed(ADMIN_ACCOUNT_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("uptime_days", _, Cause::BootedAt { .. }) => Some(Fix {
+            steps: Cow::Borrowed(RESTART_STEPS),
             pane: None,
             command: None,
         }),
@@ -289,6 +417,8 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
         ("remote_wipe", _) => Some("This platform does not provide a built-in remote erase check."),
+        ("work_account", _) => Some(ADMIN_ACCOUNT_STEPS),
+        ("uptime_days", _) => Some(RESTART_STEPS),
         ("os_auto_updates", _) => {
             Some("Enable automatic security updates in the operating system update settings.")
         }
@@ -862,5 +992,198 @@ mod linux_cause_fix_tests {
             fix.command.as_deref(),
             Some("sudo systemctl enable --now clamav-daemon")
         );
+    }
+}
+
+#[cfg(test)]
+mod linux_new_cause_tests {
+    use super::*;
+    use open_pact_core::Os;
+
+    fn fix(check: &str, value: &str, cause: Cause) -> Fix {
+        fix_for_rule(
+            &format!("builtin:{check}@1"),
+            check,
+            value,
+            Os::Linux,
+            None,
+            &[cause],
+        )
+        .unwrap_or_else(|| panic!("no fix for {check} {value}"))
+    }
+
+    #[test]
+    fn the_boot_unlock_causes_name_their_steps() {
+        assert!(
+            fix("preboot_auth", "unknown", Cause::NoLuks)
+                .steps
+                .contains("Encrypt the root volume with LUKS")
+        );
+        let hardware = fix(
+            "preboot_auth",
+            "hardware_only",
+            Cause::HardwareKeyOnly {
+                source: "TPM2".into(),
+            },
+        );
+        assert_eq!(
+            hardware.command.as_deref(),
+            Some("sudo systemd-cryptenroll --password <device>")
+        );
+        assert_eq!(hardware.pane, None);
+        assert!(
+            fix("preboot_auth", "unknown", Cause::LuksInKernelCmdline)
+                .steps
+                .contains("kernel command line")
+        );
+        assert!(
+            fix("preboot_auth", "unknown", Cause::TryEmptyPassword)
+                .steps
+                .contains("try-empty-password")
+        );
+        assert!(
+            fix("preboot_auth", "unknown", Cause::NeedsAdmin)
+                .steps
+                .contains("Run the client as root")
+        );
+    }
+
+    #[test]
+    fn the_update_and_antivirus_causes_name_their_steps() {
+        let timer = Cause::UpdateTimerOff {
+            unit: "apt-daily-upgrade.timer".into(),
+        };
+        assert!(
+            fix("os_auto_updates", "off", timer)
+                .steps
+                .contains("unattended-upgrades")
+        );
+        let download = Cause::UpdatesDownloadOnly {
+            unit: "dnf-automatic-install.timer".into(),
+        };
+        assert!(
+            fix("os_auto_updates", "off", download)
+                .steps
+                .contains("apply_updates = yes")
+        );
+        assert!(
+            fix(
+                "antimalware_signature_age_days",
+                "unknown",
+                Cause::ClamavNoDatabase
+            )
+            .steps
+            .contains("Install ClamAV")
+        );
+        let stale = fix(
+            "antimalware_signature_age_days",
+            "31",
+            Cause::ClamavDatabaseFrom {
+                date: "2026-11-14".into(),
+            },
+        );
+        assert_eq!(stale.command.as_deref(), Some("sudo freshclam"));
+    }
+
+    #[test]
+    fn the_browser_causes_split_a_policy_from_a_setting() {
+        let policy = fix(
+            "web_protection",
+            "off",
+            Cause::BrowserOff {
+                browser: "Chromium".into(),
+                profile: "Default".into(),
+                policy: true,
+            },
+        );
+        assert!(policy.steps.contains("A policy turns Safe Browsing off"));
+        let setting = fix(
+            "web_protection",
+            "off",
+            Cause::BrowserOff {
+                browser: "Chromium".into(),
+                profile: "Default".into(),
+                policy: false,
+            },
+        );
+        assert!(setting.steps.contains("Standard protection"));
+        assert!(
+            fix(
+                "web_protection",
+                "unknown",
+                Cause::BrowserUnreadable {
+                    browser: "Chromium".into()
+                }
+            )
+            .steps
+            .contains("cannot read the settings")
+        );
+        assert!(
+            fix(
+                "web_protection",
+                "unknown",
+                Cause::SandboxedBrowser {
+                    browser: "Snap".into()
+                }
+            )
+            .steps
+            .contains("Flatpak and snap browsers are not read")
+        );
+        assert!(
+            fix("web_protection", "unknown", Cause::NoBrowser)
+                .steps
+                .contains("Install one of them")
+        );
+    }
+
+    #[test]
+    fn the_journal_boot_and_account_causes_name_their_steps() {
+        assert!(
+            fix("log_oldest_record_days", "unknown", Cause::NeedsAdmin)
+                .steps
+                .contains("systemd-journal")
+        );
+        assert!(
+            fix(
+                "log_oldest_record_days",
+                "5",
+                Cause::JournalOldest {
+                    date: "2026-11-01".into()
+                }
+            )
+            .steps
+            .contains("SystemMaxUse")
+        );
+        assert!(
+            fix(
+                "uptime_days",
+                "3",
+                Cause::BootedAt {
+                    date: "2026-12-01".into()
+                }
+            )
+            .steps
+            .contains("Restart this computer")
+        );
+        let admin = fix_for_rule(
+            "builtin:work_account@1",
+            "work_account",
+            "admin",
+            Os::Windows,
+            None,
+            &[Cause::AdminAccount],
+        )
+        .unwrap();
+        assert!(admin.steps.contains("administrator"));
+    }
+
+    #[test]
+    fn the_lock_delay_and_the_automatic_login_name_their_settings() {
+        let delay = fix("screen_lock", "gt_5min", Cause::LockAfter { secs: 1200 });
+        assert!(delay.steps.contains("Lock Delay"));
+        assert_eq!(delay.pane, None);
+        let login = fix("auto_login", "on", Cause::AutoLoginOn);
+        assert!(login.steps.contains("Automatic Login"));
+        assert_eq!(login.pane, None);
     }
 }

@@ -18,7 +18,7 @@ pub(crate) fn run(id: &str, case: &Case) -> ControlValue {
                 5,
                 "Linux update input needs three timer states and two configs"
             );
-            parse_update_sources(&case.input[..3], case.optional(3), case.optional(4))
+            parse_update_sources(&case.input[..3], case.optional(3), case.optional(4)).value
         }
         "work_account" => {
             let Some(admins) = parse_admin_gids(case.text(1)) else {
