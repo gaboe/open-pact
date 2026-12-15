@@ -1240,7 +1240,9 @@ mod results {
         let by_id = |id: &str| detail.controls.iter().find(|c| c.id == id).unwrap();
         let age = by_id("os_patch_age_days");
         assert_eq!(age.status, ControlStatus::Fail);
-        assert_eq!(age.name(Some(Os::Macos)), "OS updates");
+        // The age of the last system update: macOS and Linux name it so, Windows names a cumulative one.
+        assert_eq!(age.name(Some(Os::Macos)), "System update age");
+        assert_eq!(age.name(Some(Os::Windows)), "Cumulative update age");
         assert_eq!(age.value_text(), "40");
         assert_eq!(age.required_text(), "≤ 30");
         assert_eq!(age.grace_text(), "1 d");

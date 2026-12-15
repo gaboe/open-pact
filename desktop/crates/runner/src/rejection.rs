@@ -245,8 +245,20 @@ pub fn held_manifest(text: &str) -> Option<Manifest> {
     Manifest::parse(text.as_bytes()).ok()
 }
 
+/// The system that a picture of a sample plays. Only the proof of the screens sets it.
+static SAMPLE_OS: std::sync::OnceLock<Os> = std::sync::OnceLock::new();
+
+/// Makes `this_os` answer `os`, so a picture of a Windows sample on another system names the
+/// controls as Windows does. The first call wins; the app never calls it.
+pub fn play_os(os: Os) {
+    let _ = SAMPLE_OS.set(os);
+}
+
 /// The operating system of this computer, as the manifest names it.
-pub const fn this_os() -> Option<Os> {
+pub fn this_os() -> Option<Os> {
+    if let Some(os) = SAMPLE_OS.get() {
+        return Some(*os);
+    }
     if cfg!(target_os = "macos") {
         Some(Os::Macos)
     } else if cfg!(target_os = "windows") {
@@ -263,6 +275,13 @@ pub const fn this_os() -> Option<Os> {
 pub fn name_on(known: &Builtin, os: Option<Os>) -> &'static str {
     match (known.id, os) {
         ("preboot_auth", Some(Os::Windows)) => "BitLocker startup PIN",
+        // The age of the last cumulative update, not of every update: Windows counts the one that
+        // sets the build. The other systems count the last installed update of any kind.
+        ("os_patch_age_days", Some(Os::Windows)) => "Cumulative update age",
+        ("os_patch_age_days", Some(Os::Macos | Os::Linux)) => "System update age",
+        ("log_oldest_record_days", Some(Os::Windows)) => "Event log history (Security and System)",
+        ("powershell_logging", Some(Os::Windows)) => "PowerShell script block logging",
+        ("process_audit", Some(Os::Windows)) => "Process creation auditing",
         _ => known.name,
     }
 }

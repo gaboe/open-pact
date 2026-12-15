@@ -331,6 +331,68 @@ mod tests {
             "Heslo při spuštění"
         );
     }
+    #[test]
+    fn four_controls_name_what_windows_measures() {
+        let names = |id: &str, os: Os| {
+            (
+                control_label(&crate::words::EN, id, Some(os)),
+                control_label(&crate::words::CS, id, Some(os)),
+            )
+        };
+        // The update age is the age of the last cumulative update on Windows, and of the last system
+        // update on the other systems. The old name, System updates, hid that.
+        assert_eq!(
+            names("os_patch_age_days", Os::Windows),
+            (
+                "Cumulative update age".into(),
+                "Stáří kumulativní aktualizace".into()
+            )
+        );
+        for os in [Os::Macos, Os::Linux] {
+            assert_eq!(
+                names("os_patch_age_days", os),
+                (
+                    "System update age".into(),
+                    "Stáří aktualizace systému".into()
+                )
+            );
+        }
+        assert_eq!(
+            names("log_oldest_record_days", Os::Windows),
+            (
+                "Event log history (Security and System)".into(),
+                "Historie protokolů Security a System".into()
+            )
+        );
+        assert_eq!(
+            names("powershell_logging", Os::Windows),
+            (
+                "PowerShell script block logging".into(),
+                "Protokolování bloků skriptů PowerShellu".into()
+            )
+        );
+        assert_eq!(
+            names("process_audit", Os::Windows),
+            (
+                "Process creation auditing".into(),
+                "Audit vytváření procesů".into()
+            )
+        );
+        // Another system keeps the catalog name of a control that only Windows measures.
+        assert_eq!(
+            names("log_oldest_record_days", Os::Macos),
+            (
+                "Event log history".into(),
+                "Historie protokolu událostí".into()
+            )
+        );
+        // The name of a finding on this computer follows the same table.
+        assert_eq!(
+            control_label(&crate::words::CS, "os_patch_age_days", None),
+            "Aktualizace systému"
+        );
+    }
+
     use crate::words::{CS, EN};
     use serde_json::json;
     use time::UtcOffset;

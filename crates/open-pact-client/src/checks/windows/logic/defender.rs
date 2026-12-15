@@ -49,6 +49,22 @@ pub(crate) fn ages(status: &Status, now: i64) -> Option<(String, String)> {
     ))
 }
 
+/// `defender_state`: `primary` for a Defender that runs in normal mode with the antivirus and
+/// the service on, `off` for one in normal mode that has either off, and `mode:<mode>` for one
+/// that another product replaced. It explains an unknown value; no control reads it as a value.
+pub(crate) fn state(status: &Status) -> String {
+    match status.running_mode.as_deref() {
+        None | Some("") => "unknown".to_owned(),
+        Some(mode) if !mode.eq_ignore_ascii_case("Normal") => format!("mode:{mode}"),
+        Some(_)
+            if status.antivirus_enabled == Some(true) && status.service_enabled == Some(true) =>
+        {
+            "primary".to_owned()
+        }
+        Some(_) => "off".to_owned(),
+    }
+}
+
 /// `antimalware_realtime`: `on` or `off`, or `None` for unknown.
 pub(crate) fn realtime(status: &Status) -> Option<&'static str> {
     if !status.normal() {
@@ -105,6 +121,21 @@ mod tests {
     }
 
     const NOW: i64 = 1_796_884_222;
+
+    #[test]
+    fn the_state_names_a_defender_that_another_product_replaced() {
+        assert_eq!(state(&status("Normal", true, true, true)), "primary");
+        assert_eq!(state(&status("normal", true, false, true)), "primary");
+        assert_eq!(state(&status("Passive", true, true, true)), "mode:Passive");
+        assert_eq!(
+            state(&status("EDR Block Mode", true, true, true)),
+            "mode:EDR Block Mode"
+        );
+        // Normal mode with the service or the antivirus off is no other product.
+        assert_eq!(state(&status("Normal", false, true, true)), "off");
+        assert_eq!(state(&status("Normal", true, true, false)), "off");
+        assert_eq!(state(&Status::default()), "unknown");
+    }
 
     #[test]
     fn the_fallback_needs_a_primary_defender_with_real_time_protection() {

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+#[cfg(any(target_os = "windows", test))]
+use super::Cause;
+
 #[cfg(any(target_os = "macos", test))]
 use super::Run;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -424,7 +427,7 @@ fn firefox_policy(machine: Machine<'_>, app: &Path) -> Result<Value, ()> {
 }
 
 /// What the policy alone says about one Firefox key. `None`: the profile of the user decides.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn firefox_policy_state(policy: &Value, key: &str) -> Option<Protection> {
     match policy
         .pointer("/policies/Preferences")
@@ -932,6 +935,69 @@ pub fn windows(screen: &str, text: &str) -> &'static str {
     }
 }
 
+/// Whether a policy, not a setting of the user, turns off the protection of a Windows browser.
+#[cfg(any(target_os = "windows", test))]
+fn windows_off_by_policy(browser: &Value) -> bool {
+    let Some(policy) = browser.get("policy").filter(|v| v.is_object()) else {
+        return false;
+    };
+    match browser.get("kind").and_then(Value::as_str) {
+        Some("firefox") => FIREFOX_KEYS
+            .iter()
+            .any(|key| firefox_policy_state(policy, key) == Some(Protection::Off)),
+        Some(kind @ ("chrome" | "brave" | "edge")) => {
+            chromium_policy(policy, kind == "edge") == Some(Protection::Off)
+        }
+        _ => false,
+    }
+}
+
+/// The causes of a Windows web protection: SmartScreen and each browser that is off, with the
+/// reach of a policy. When nothing is off, the browsers that could not be read.
+#[cfg(any(target_os = "windows", test))]
+pub fn windows_causes(screen: &str, text: &str) -> Vec<Cause> {
+    let mut causes = Vec::new();
+    if smartscreen(screen) == Protection::Off {
+        causes.push(Cause::SmartScreenOff {
+            policy: screen.starts_with("0|"),
+        });
+    }
+    let Ok(Value::Array(browsers)) = serde_json::from_str::<Value>(text) else {
+        return causes;
+    };
+    let kind = |browser: &Value| {
+        browser
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut browsers_off = Vec::new();
+    let mut unreadable = Vec::new();
+    for browser in &browsers {
+        match windows_browser(browser) {
+            Protection::Off => browsers_off.push(Cause::BrowserOff {
+                browser: kind(browser),
+                policy: windows_off_by_policy(browser),
+            }),
+            Protection::Unknown => unreadable.push(Cause::BrowserUnreadable {
+                browser: kind(browser),
+            }),
+            Protection::On => {}
+        }
+    }
+    // A browser that cannot be read matters only when nothing is known to be off.
+    if browsers_off.is_empty() && causes.is_empty() {
+        browsers_off = unreadable;
+    }
+    for cause in browsers_off {
+        if !causes.contains(&cause) {
+            causes.push(cause);
+        }
+    }
+    causes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,6 +1290,76 @@ mod tests {
             ),
             Protection::Off
         );
+    }
+
+    #[test]
+    fn windows_web_protection_names_smartscreen_and_each_browser_that_is_off() {
+        let chrome_user = json!({"kind":"chrome","policy":{},"recommended":{},"prefs":{"safebrowsing":{"enabled":false}}});
+        let edge_policy = json!({"kind":"edge","policy":{"SmartScreenEnabled":false},"recommended":{},"prefs":{}});
+        let firefox_policy = json!({"kind":"firefox","policy":{"policies":{"Preferences":{"browser.safebrowsing.malware.enabled":{"Value":false,"Status":"locked"}}}},"prefs":""});
+        let on = json!({"kind":"brave","policy":{},"recommended":{},"prefs":{}});
+        let text = |items: &[&serde_json::Value]| serde_json::to_string(items).unwrap();
+        // SmartScreen: off by the setting of the user, or by a policy.
+        assert_eq!(
+            windows_causes("|Off", &text(&[&on])),
+            vec![Cause::SmartScreenOff { policy: false }]
+        );
+        assert_eq!(
+            windows_causes("0|", &text(&[&on])),
+            vec![Cause::SmartScreenOff { policy: true }]
+        );
+        // Each browser that is off, with the reach of a policy. A browser that is on is no cause.
+        assert_eq!(
+            windows_causes(
+                "1|",
+                &text(&[&chrome_user, &edge_policy, &firefox_policy, &on])
+            ),
+            vec![
+                Cause::BrowserOff {
+                    browser: "chrome".into(),
+                    policy: false
+                },
+                Cause::BrowserOff {
+                    browser: "edge".into(),
+                    policy: true
+                },
+                Cause::BrowserOff {
+                    browser: "firefox".into(),
+                    policy: true
+                },
+            ]
+        );
+        // The same browser in two profiles is one cause.
+        assert_eq!(
+            windows_causes("1|", &text(&[&chrome_user, &chrome_user])),
+            vec![Cause::BrowserOff {
+                browser: "chrome".into(),
+                policy: false
+            }]
+        );
+        assert!(windows_causes("1|", &text(&[&on])).is_empty());
+    }
+
+    #[test]
+    fn windows_web_protection_names_an_unreadable_browser_only_when_nothing_is_off() {
+        let unreadable = json!({"kind":"firefox","unreadable":true});
+        let chrome_user = json!({"kind":"chrome","policy":{},"recommended":{},"prefs":{"safebrowsing":{"enabled":false}}});
+        let text = |items: &[&serde_json::Value]| serde_json::to_string(items).unwrap();
+        assert_eq!(
+            windows_causes("1|", &text(&[&unreadable])),
+            vec![Cause::BrowserUnreadable {
+                browser: "firefox".into()
+            }]
+        );
+        assert_eq!(
+            windows_causes("1|", &text(&[&unreadable, &chrome_user])),
+            vec![Cause::BrowserOff {
+                browser: "chrome".into(),
+                policy: false
+            }]
+        );
+        // A read that is no list names nothing.
+        assert!(windows_causes("1|", "garbage").is_empty());
     }
 
     #[test]

@@ -192,12 +192,28 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
 pub fn pane_launch(
     pane: open_pact_client::Pane,
 ) -> Option<(&'static str, &'static [&'static str])> {
+    cfg!(windows).then(|| windows_launch(pane))
+}
+
+/// The launch of a page of Windows. A page of the settings opens through `explorer.exe` with its
+/// `ms-settings:` link, a page of Windows Security with its `windowsdefender:` link.
+#[cfg(feature = "client")]
+fn windows_launch(pane: open_pact_client::Pane) -> (&'static str, &'static [&'static str]) {
+    use open_pact_client::Pane;
     match pane {
         // The classic screen saver dialog. It reads the same keys as the check.
-        open_pact_client::Pane::WindowsScreenSaver if cfg!(windows) => {
-            Some(("control.exe", &["desk.cpl,,@screensaver"]))
-        }
-        open_pact_client::Pane::WindowsScreenSaver => None,
+        Pane::WindowsScreenSaver => ("control.exe", &["desk.cpl,,@screensaver"]),
+        Pane::WindowsUpdate => ("explorer.exe", &["ms-settings:windowsupdate"]),
+        Pane::WindowsSecurityVirus => ("explorer.exe", &["windowsdefender://threat"]),
+        Pane::WindowsFirewall => ("explorer.exe", &["windowsdefender://network"]),
+        Pane::WindowsAppBrowser => ("explorer.exe", &["windowsdefender://appbrowser"]),
+        Pane::BitLocker => (
+            "control.exe",
+            &["/name", "Microsoft.BitLockerDriveEncryption"],
+        ),
+        Pane::EventViewer => ("mmc.exe", &["eventvwr.msc"]),
+        Pane::WindowsRecovery => ("explorer.exe", &["ms-settings:recovery"]),
+        Pane::WindowsOtherUsers => ("explorer.exe", &["ms-settings:otherusers"]),
     }
 }
 
@@ -920,5 +936,73 @@ mod capture_tests {
         capture.add(&bytes[..1]);
         capture.add(&bytes[1..]);
         assert_eq!(capture.text(), "ř");
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod pane_tests {
+    use super::{pane_launch, windows_launch};
+    use open_pact_client::Pane;
+
+    /// A new page does not compile until this match names it, and `PANES` lists it.
+    fn place(pane: Pane) -> usize {
+        match pane {
+            Pane::WindowsScreenSaver => 0,
+            Pane::WindowsUpdate => 1,
+            Pane::WindowsSecurityVirus => 2,
+            Pane::WindowsFirewall => 3,
+            Pane::WindowsAppBrowser => 4,
+            Pane::BitLocker => 5,
+            Pane::EventViewer => 6,
+            Pane::WindowsRecovery => 7,
+            Pane::WindowsOtherUsers => 8,
+        }
+    }
+
+    const PANES: [Pane; 9] = [
+        Pane::WindowsScreenSaver,
+        Pane::WindowsUpdate,
+        Pane::WindowsSecurityVirus,
+        Pane::WindowsFirewall,
+        Pane::WindowsAppBrowser,
+        Pane::BitLocker,
+        Pane::EventViewer,
+        Pane::WindowsRecovery,
+        Pane::WindowsOtherUsers,
+    ];
+
+    #[test]
+    fn every_page_is_listed_once() {
+        let places: Vec<usize> = PANES.iter().copied().map(place).collect();
+        assert_eq!(places, (0..PANES.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_page_of_windows_starts_one_known_program_with_a_fixed_link() {
+        for pane in PANES {
+            let (program, args) = windows_launch(pane);
+            assert!(
+                ["control.exe", "explorer.exe", "mmc.exe"].contains(&program),
+                "{pane:?}: {program}"
+            );
+            assert!(!args.is_empty(), "{pane:?}");
+            for arg in args {
+                assert!(!arg.contains(['&', '|', ';', '"', '%']), "{pane:?}: {arg}");
+            }
+            if program == "explorer.exe" {
+                assert!(
+                    args[0].starts_with("ms-settings:")
+                        || args[0].starts_with("windowsdefender://"),
+                    "{pane:?}: {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_of_windows_opens_only_on_windows() {
+        for pane in PANES {
+            assert_eq!(pane_launch(pane).is_some(), cfg!(windows), "{pane:?}");
+        }
     }
 }
