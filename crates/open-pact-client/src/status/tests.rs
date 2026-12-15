@@ -1341,18 +1341,9 @@ async fn a_denied_answer_names_the_response_time() {
 }
 
 #[tokio::test]
-async fn a_finding_is_worded_with_the_causes_of_the_job_that_measured_the_same_values() {
+async fn a_finding_keeps_its_general_hint_whatever_the_system_job_found() {
     let fixture = Fixture::new("denied").await;
     let mut report = fixture.report(false).await;
-    let manifest =
-        Manifest::parse(&std::fs::read(fixture.home.file("manifest.toml")).unwrap()).unwrap();
-    // The claim of the fixture is a macOS claim; the cause that this test uses is a Windows one.
-    report.last_claim.as_mut().unwrap().os = Some(open_pact_core::Os::Windows);
-    let results = report.last_claim.as_ref().unwrap().results.clone();
-    let causes = std::collections::BTreeMap::from([(
-        "firewall".to_owned(),
-        vec![crate::checks::Cause::NeedsAdmin],
-    )]);
     let fix_of = |report: &Report| {
         report
             .issues
@@ -1362,15 +1353,16 @@ async fn a_finding_is_worded_with_the_causes_of_the_job_that_measured_the_same_v
             .unwrap()
     };
     let before = fix_of(&report);
-    // A job that measured other values says nothing about this claim.
-    report.schedule.system_job_causes = causes.clone();
-    report.reword_findings(Some(&manifest));
+    // The SYSTEM job measured the same values and found a policy behind them. The text does not
+    // take that cause: it would name a command that the Run line below it does not print.
+    report.schedule.system_job_results = report.last_claim.as_ref().unwrap().results.clone();
+    report.schedule.system_job_causes = std::collections::BTreeMap::from([(
+        "screen_lock".to_owned(),
+        vec![crate::checks::Cause::LockPolicy { secs: 1200 }],
+    )]);
+    let text = report.render();
     assert_eq!(fix_of(&report), before);
-    // The same values: the text takes the causes that the JSON of the schedule holds.
-    report.schedule.system_job_results = results;
-    report.reword_findings(Some(&manifest));
-    assert_eq!(fix_of(&report), crate::checks::NEEDS_ADMIN_STEPS);
-    assert_ne!(before, crate::checks::NEEDS_ADMIN_STEPS);
+    assert!(!text.contains("the command below"), "{text}");
 }
 
 #[tokio::test]
@@ -2085,12 +2077,7 @@ fn the_status_hint_of_a_macos_screen_lock_follows_the_rule_version() {
             os: Some(Os::Macos),
             results: std::collections::BTreeMap::from([("screen_lock".into(), value)]),
         };
-        finding_hint(
-            Some(&manifest),
-            &evidence,
-            "screen_lock = x, required",
-            &Default::default(),
-        )
+        finding_hint(Some(&manifest), &evidence, "screen_lock = x, required")
     };
     let v1 = hint_of(1, ControlValue::Text("gt_15min".into()));
     assert!(v1.contains("Require password after"), "{v1}");
@@ -2133,7 +2120,7 @@ fn an_outdated_client_warning_gets_the_update_hint_and_its_countdown() {
         results: std::collections::BTreeMap::new(),
     };
     assert_eq!(
-        finding_hint(None, &evidence, &message, &Default::default()),
+        finding_hint(None, &evidence, &message),
         OUTDATED_CLIENT_HINT
     );
     let deadline = warning_deadline(

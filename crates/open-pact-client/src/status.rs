@@ -544,7 +544,6 @@ async fn collect_with_pending(
             Ok(None) => (),
             Ok(Some(job)) => {
                 report.job(&job, home, &command, turned_off);
-                report.reword_findings(manifest.as_ref());
             }
             Err(error) => {
                 report.schedule.job = format!("unknown; OS query failed: {error:#}");
@@ -1090,32 +1089,6 @@ impl Report {
         });
     }
 
-    /// Words the issues of the gateway findings again with the causes of the SYSTEM job, when the
-    /// job measured what the last claim holds: the text then says what the JSON of the schedule
-    /// says for the same measurement.
-    fn reword_findings(&mut self, manifest: Option<&Manifest>) {
-        let Some(evidence) = &self.last_claim else {
-            return;
-        };
-        if self.schedule.system_job_causes.is_empty()
-            || self.schedule.system_job_results != evidence.results
-        {
-            return;
-        }
-        for message in evidence.reasons.iter().chain(&evidence.warnings) {
-            let hint = finding_hint(
-                manifest,
-                evidence,
-                message,
-                &self.schedule.system_job_causes,
-            );
-            let text = format!("Gateway at {}: {message}", evidence.response_at);
-            if let Some(issue) = self.issues.iter_mut().find(|issue| issue.message == text) {
-                issue.fix = Some(hint.as_ref().into());
-            }
-        }
-    }
-
     fn read_claim(
         &mut self,
         home: &Home,
@@ -1161,7 +1134,7 @@ impl Report {
             (Urgency::Warning, &evidence.warnings),
         ] {
             for message in messages {
-                let hint = finding_hint(manifest, &evidence, message, &Default::default());
+                let hint = finding_hint(manifest, &evidence, message);
                 let deadline = if urgency == Urgency::Warning {
                     warning_deadline(message, counted_from, &record.time, now)
                 } else {
@@ -1262,11 +1235,7 @@ impl Report {
             .last_check()
             .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
             .map(timestamp);
-        let seen = if inspection.is_system() {
-            crate::schedule::read_system_job_results(home)
-        } else {
-            Default::default()
-        };
+        let seen = inspection.found();
         self.schedule.system_job_results = seen.results;
         self.schedule.system_job_causes = seen.causes;
         self.schedule.machine_client = inspection.machine_state();
@@ -1583,7 +1552,6 @@ fn finding_hint(
     manifest: Option<&Manifest>,
     evidence: &ClaimEvidence,
     message: &str,
-    causes: &std::collections::BTreeMap<String, Vec<crate::checks::Cause>>,
 ) -> std::borrow::Cow<'static, str> {
     if message.starts_with("client_version = ") {
         return std::borrow::Cow::Borrowed(OUTDATED_CLIENT_HINT);
@@ -1605,7 +1573,7 @@ fn finding_hint(
                     &value.to_string(),
                     os,
                     control.required.get(&os),
-                    causes.get(id).map_or(&[], Vec::as_slice),
+                    &[],
                 )
                 .map(|fix| fix.steps)
             })

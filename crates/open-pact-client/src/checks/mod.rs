@@ -152,7 +152,7 @@ impl From<ControlValue> for Reading {
 
 /// What one run of the checks found: the values, which are signed, and apart from them the causes,
 /// which are not. `causes` holds only the controls that have at least one cause.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Found {
     pub(crate) results: BTreeMap<String, ControlValue>,
     pub(crate) causes: BTreeMap<String, Vec<Cause>>,

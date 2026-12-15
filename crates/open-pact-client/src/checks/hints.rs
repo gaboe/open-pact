@@ -442,6 +442,43 @@ mod tests {
     }
 
     #[test]
+    fn steps_that_point_to_a_command_below_come_with_that_command() {
+        let limit = Accepted::Max(open_pact_core::Maximum { max: 5 });
+        for required in [Some(&limit), None] {
+            for cause in Cause::examples() {
+                let fix = fix_for_rule(
+                    "builtin:screen_lock@2",
+                    "screen_lock",
+                    "none",
+                    Os::Windows,
+                    required,
+                    std::slice::from_ref(&cause),
+                )
+                .unwrap();
+                if fix.steps.contains("the command below") {
+                    let command = fix.command.unwrap_or_default();
+                    assert!(
+                        command.contains("InactivityTimeoutSecs"),
+                        "{cause:?}: {}",
+                        fix.steps
+                    );
+                }
+            }
+        }
+        // The rule without causes never points to a command.
+        let fix = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Windows,
+            Some(&limit),
+            &[],
+        )
+        .unwrap();
+        assert!(!fix.steps.contains("the command below") && fix.command.is_none());
+    }
+
+    #[test]
     fn compliant_values_need_no_hint() {
         assert_eq!(fix_hint("disk_encryption", "full", Os::Macos), None);
         assert_eq!(fix_hint("auto_login", "off", Os::Linux), None);

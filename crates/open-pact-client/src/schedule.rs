@@ -4608,6 +4608,8 @@ struct SystemInspection {
     query_error: Option<String>,
     /// When the job last checked, from its state folder, when this process could read it.
     last_check: Option<i64>,
+    /// What the job measured at that check, from the same reading of its state folder.
+    found: crate::checks::Found,
 }
 
 #[cfg(test)]
@@ -4648,6 +4650,7 @@ impl JobInspection {
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
                 last_check: None,
+                found: Default::default(),
             }),
         }
     }
@@ -4677,6 +4680,15 @@ impl JobInspection {
     /// When the SYSTEM job last checked, in Unix seconds, when this process could read its state.
     pub(crate) fn last_check(&self) -> Option<i64> {
         self.system.as_ref().and_then(|system| system.last_check)
+    }
+
+    /// What the SYSTEM job measured at the check that `last_check` names, empty when its state could
+    /// not be read. It comes from the same reading of the state file as `last_check`.
+    pub(crate) fn found(&self) -> crate::checks::Found {
+        self.system
+            .as_ref()
+            .map(|system| system.found.clone())
+            .unwrap_or_default()
     }
 
     /// Whether this is a SYSTEM job, which carries the machine client beside the task.
@@ -4846,18 +4858,24 @@ pub(crate) fn inspect_system_job(home: &Home) -> Result<JobInspection> {
     // The profile list costs a start of PowerShell, so a standard user, who cannot read the task,
     // does not read it.
     let fallback = elevated.then(crate::machine::default_user_home).flatten();
-    system_job_from(
+    // One reading of the state file gives the time and the values with their causes.
+    let seen = read_system_job_state(&home);
+    let mut inspection = system_job_from(
         &home,
         machine_client,
         elevated,
         &machine,
         fallback.as_deref(),
         StateReading {
-            last_check: read_system_job_last_check(&home),
+            last_check: seen.as_ref().and_then(|seen| seen.last_check),
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
         },
         |home| observe(home, None, false, &machine),
-    )
+    )?;
+    if let (Some(system), Some(seen)) = (inspection.system.as_mut(), seen) {
+        system.found = seen.found();
+    }
+    Ok(inspection)
 }
 
 /// What the state folder of the SYSTEM job showed, and the time it was read.
@@ -4944,6 +4962,7 @@ fn system_job_from(
             task_id,
             query_error,
             last_check,
+            found: Default::default(),
         }),
     })
 }
@@ -5058,18 +5077,6 @@ pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
     read_system_job_state(home)?.last_check
 }
 
-/// What the SYSTEM job measured at its last check, from the same state folder: the value of each
-/// control, and the causes behind the values that fail. Both are empty when the state cannot be
-/// read or the job has not recorded a check yet; a state of an older client has no causes.
-pub(crate) fn read_system_job_results(home: &Home) -> crate::checks::Found {
-    read_system_job_state(home)
-        .map(|seen| crate::checks::Found {
-            results: seen.last_results.unwrap_or_default(),
-            causes: seen.last_causes.unwrap_or_default(),
-        })
-        .unwrap_or_default()
-}
-
 /// The facts of the job state that the account of the job may read.
 #[derive(Deserialize)]
 struct SystemJobSeen {
@@ -5078,6 +5085,17 @@ struct SystemJobSeen {
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
     #[serde(default)]
     last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
+}
+
+impl SystemJobSeen {
+    /// What the job measured at its last check: the value of each control, and the causes behind
+    /// the values that fail. A state of an older client has no causes.
+    fn found(self) -> crate::checks::Found {
+        crate::checks::Found {
+            results: self.last_results.unwrap_or_default(),
+            causes: self.last_causes.unwrap_or_default(),
+        }
+    }
 }
 
 fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
@@ -8943,6 +8961,7 @@ esac
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
                 last_check: None,
+                found: Default::default(),
             }),
         }
     }
@@ -10934,6 +10953,24 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let old: SystemJobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
         assert_eq!(old.last_results, None);
         assert_eq!(old.last_causes, None);
+    }
+
+    #[test]
+    fn the_time_the_values_and_the_causes_come_from_one_state_file() {
+        let text = r#"{"last_check":7,"last_results":{"screen_lock":"none"},"last_causes":{"screen_lock":[{"kind":"saver_none"}]}}"#;
+        let seen: SystemJobSeen = serde_json::from_str(text).unwrap();
+        assert_eq!(seen.last_check, Some(7));
+        let found = seen.found();
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(
+            found.causes["screen_lock"],
+            vec![crate::checks::Cause::SaverNone]
+        );
+        // A state of an older client has values and no causes.
+        let old: SystemJobSeen =
+            serde_json::from_str(r#"{"last_check":5,"last_results":{"screen_lock":"none"}}"#)
+                .unwrap();
+        assert!(old.found().causes.is_empty());
     }
 
     #[test]
