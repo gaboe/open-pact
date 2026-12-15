@@ -527,6 +527,12 @@ fn removing_a_probe_keeps_the_comments_of_the_other_entries() {
 fn the_first_edit_of_an_old_probe_table_keeps_the_interval_comment() {
     let text = manifest::set_send_text(OLD_PROBE_KEYS, SendPart::Vpn, "interval", "2h").unwrap();
     assert!(text.contains("interval = \"2h\" # hourly"), "{text}");
+    assert!(
+        text.contains("probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]"),
+        "{text}"
+    );
+    assert!(!text.contains("probe = "), "{text}");
+    assert!(!text.contains("probe_name"), "{text}");
     let text = manifest::set_probe_text(
         OLD_PROBE_KEYS,
         0,

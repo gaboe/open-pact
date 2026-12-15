@@ -2265,6 +2265,9 @@ fn send_table_mut(
 pub fn set_send_text(text: &str, part: SendPart, key: &str, value: &str) -> Result<String, String> {
     let mut document = converted(text)?;
     let table = send_table_mut(&mut document, part)?;
+    if matches!(part, SendPart::Vpn) {
+        list_probes(table);
+    }
     if value.is_empty() && key == "check" {
         table.remove(key);
     } else {
