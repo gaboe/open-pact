@@ -1302,6 +1302,8 @@ async fn check_json_prints_the_accepted_claim() {
     assert_eq!(controls[0]["id"], "os_supported");
     assert!(controls[0]["ok"].is_boolean());
     assert!(controls[0].get("value").is_some());
+    // A control with no cause prints no `causes` key.
+    assert!(controls[0].get("causes").is_none());
     assert!(
         fixture
             .gateway

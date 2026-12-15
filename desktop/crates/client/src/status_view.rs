@@ -1289,6 +1289,27 @@ impl AppView {
                 cx,
             )
         });
+        // The page of the system settings that the steps name. A press that fails says why.
+        let pane_button = item.pane.map(|pane| {
+            let label = w.issue.open_settings;
+            self.in_view(
+                format!("open-pane-{index}"),
+                Button::new(("open-pane", index))
+                    .label(label)
+                    .debug_selector(move || format!("open-pane-{index}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(error) = runner::open_pane(pane) {
+                            this.error = Some(Notice::Text(error));
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+            .probe(format!("open-pane-{index}"))
+            .role("button")
+            .text(label)
+        });
         let changes_button = extra.changes_button.then(|| {
             self.in_view(
                 format!("issue-changes-{index}"),
@@ -1323,7 +1344,12 @@ impl AppView {
                             .child(item.title.clone()),
                     )
                     .when(!waiting, |head| {
-                        head.child(div().flex_none().child(pill(w.issue.to_fix, Tone::Warn)))
+                        let (text, tone) = if item.needs_admin {
+                            (w.issue.needs_admin, Tone::Info)
+                        } else {
+                            (w.issue.to_fix, Tone::Warn)
+                        };
+                        head.child(div().flex_none().child(pill(text, tone)))
                     }),
             )
             .when_some(extra.detail.clone(), |card, text| {
@@ -1404,6 +1430,75 @@ impl AppView {
                 )
             }),
         };
+        // Why the control fails, from what the check read.
+        card = card.when(!item.why.is_empty(), |card| {
+            let joined = item.why.join("\n");
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().muted))
+                            .child(w.issue.why_label),
+                    )
+                    .children(item.why.iter().map(|line| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(pal().ink_2))
+                            .child(line.clone())
+                    }))
+                    .probe(format!("item-why-{index}"))
+                    .text(joined),
+            )
+        });
+        let command_copy = item.command.clone().map(|command| {
+            let copied = self.command_copied == Some(index);
+            let caption = match copied.then(|| self.command_note.outcome()).flatten() {
+                None => w.issue.copy_command,
+                Some(CopyOutcome::Copied) => w.chrome.copied,
+                Some(CopyOutcome::Failed) => w.chrome.copy_failed,
+            };
+            let to_copy = command.clone();
+            let button = Button::new(("copy-command", index))
+                .label(caption)
+                .small()
+                .debug_selector(move || format!("copy-command-{index}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.command_copied = Some(index);
+                    copy_text(this, cx, to_copy.clone(), |view| &mut view.command_note);
+                }));
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.))
+                // The command wraps inside the card and the mouse selects it.
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(pal().chip))
+                        .font_family(mono())
+                        .text_size(px(12.))
+                        .text_color(rgb(pal().ink))
+                        .child(command.clone())
+                        .probe(format!("item-command-{index}"))
+                        .text(command),
+                )
+                .child(
+                    self.in_view(format!("copy-command-{index}"), button, cx)
+                        .probe(format!("copy-command-{index}"))
+                        .role("button")
+                        .text(caption),
+                )
+        });
         card = card
             .when_some(item.fix.clone(), |card, fix| {
                 card.child(
@@ -1411,28 +1506,46 @@ impl AppView {
                         .pt(px(10.))
                         .border_t_1()
                         .border_color(rgb(pal().rule_2))
-                        .text_size(px(13.))
-                        .text_color(rgb(pal().ink_2))
-                        .child(fix.clone())
-                        .probe(format!("item-fix-{index}"))
-                        .text(fix),
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal().muted))
+                                .child(w.issue.fix_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(pal().ink_2))
+                                .child(fix.clone())
+                                .probe(format!("item-steps-{index}"))
+                                .text(fix),
+                        ),
                 )
             })
+            .when_some(command_copy, |card, command| card.child(command))
             .when_some(item.note.clone().filter(|_| !hide_note), |card, text| {
                 card.child(note(text))
             });
         // The last row of the card, under the hint: the main action first, then the second one.
-        card.when(button.is_some() || changes_button.is_some(), |card| {
-            card.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when_some(button, |row, button| row.child(button))
-                    .when_some(changes_button, |row, button| row.child(button)),
-            )
-        })
+        card.when(
+            button.is_some() || changes_button.is_some() || pane_button.is_some(),
+            |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when_some(button, |row, button| row.child(button))
+                        .when_some(pane_button, |row, button| row.child(button))
+                        .when_some(changes_button, |row, button| row.child(button)),
+                )
+            },
+        )
     }
 }
 

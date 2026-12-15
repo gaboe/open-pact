@@ -185,6 +185,41 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The program and the arguments that open `pane` on this system. `None` when this system has no
+/// such page. This table is the only place that maps a page to a command: the app starts nothing
+/// that a result, a file or a cause carries.
+#[cfg(feature = "client")]
+pub fn pane_launch(
+    pane: open_pact_client::Pane,
+) -> Option<(&'static str, &'static [&'static str])> {
+    match pane {
+        // The classic screen saver dialog. It reads the same keys as the check.
+        open_pact_client::Pane::WindowsScreenSaver if cfg!(windows) => {
+            Some(("control.exe", &["desk.cpl,,@screensaver"]))
+        }
+        open_pact_client::Pane::WindowsScreenSaver => None,
+    }
+}
+
+/// Opens a page of the system settings and does not wait for it.
+#[cfg(feature = "client")]
+pub fn open_pane(pane: open_pact_client::Pane) -> Result<(), String> {
+    let (program, args) =
+        pane_launch(pane).ok_or_else(|| "this page does not exist on this system".to_owned())?;
+    let mut child = command(Path::new(program))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    // Reap the child; the exit status of a settings program says nothing about the page.
+    std::thread::spawn(move || {
+        child.wait().ok();
+    });
+    Ok(())
+}
+
 /// Quotes one word for a POSIX shell, so a shown command can be pasted back safely.
 pub fn shell_quote(word: &str) -> String {
     let plain = !word.is_empty()

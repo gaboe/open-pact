@@ -144,7 +144,9 @@ fn worker(sender: &mpsc::Sender<Message>) {
     let context_sent = Message::Section {
         name: "context",
         output: Output {
-            pairs: Vec::new(),
+            // Whether this run had the administrator right: the checks that it gates say so when
+            // they have no value.
+            pairs: vec![("admin", String::from(if ctx.admin { "1" } else { "0" }))],
             errors: context_errors,
         },
         elapsed: Duration::ZERO,

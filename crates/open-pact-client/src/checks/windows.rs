@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use super::buckets;
 use super::buckets::Lock;
+use super::{Cause, Reading};
 use open_pact_core::ControlValue;
 use time::Date;
 #[cfg(any(windows, test))]
@@ -112,8 +113,11 @@ fn parse_log_cleared(text: &str) -> ControlValue {
     }
 }
 
-pub fn disk_encryption() -> ControlValue {
-    value("bitlocker").map_or("unknown", parse_bitlocker).into()
+pub fn disk_encryption() -> Reading {
+    let bitlocker = value("bitlocker");
+    let value: ControlValue = bitlocker.map_or("unknown", parse_bitlocker).into();
+    // A standard-user token reads 0 for every state, so a 0 without the right is no answer.
+    needs_admin(value, bitlocker == Some("0"))
 }
 
 pub fn firewall() -> ControlValue {
@@ -121,26 +125,59 @@ pub fn firewall() -> ControlValue {
 }
 
 /// A lock timeout set by policy wins over the user's secure screen saver.
-pub fn screen_lock() -> ControlValue {
-    lock().bucket().into()
+pub fn screen_lock() -> Reading {
+    let (lock, causes) = lock();
+    Reading {
+        value: lock.bucket().into(),
+        causes,
+    }
 }
 
 /// `screen_lock@2`: the same setting in whole minutes.
-pub fn screen_lock_minutes() -> ControlValue {
-    lock().minutes()
+pub fn screen_lock_minutes() -> Reading {
+    let (lock, causes) = lock();
+    Reading {
+        value: lock.minutes(),
+        causes,
+    }
 }
 
-fn lock() -> Lock {
+/// The lock of this computer and the facts that decide it. An unreadable setting has no cause.
+fn lock() -> (Lock, Vec<Cause>) {
     match value("lock_policy") {
-        Some("!") | None => return Lock::Unknown,
+        Some("!") | None => return (Lock::Unknown, Vec::new()),
         Some(value) if !value.is_empty() => match parse_dword(value) {
-            Some(seconds) if seconds > 0 => return Lock::Seconds(u64::from(seconds)),
+            Some(seconds) if seconds > 0 => {
+                return (
+                    Lock::Seconds(u64::from(seconds)),
+                    vec![Cause::LockPolicy {
+                        secs: u64::from(seconds),
+                    }],
+                );
+            }
             Some(_) => {}
-            None => return Lock::Unknown,
+            None => return (Lock::Unknown, Vec::new()),
         },
         _ => {}
     }
     screen_savers_lock(value("screen_savers").unwrap_or_default())
+}
+
+/// Whether this run had no administrator right. A batch that does not say, such as a fixture, is
+/// not judged.
+fn without_admin() -> bool {
+    value("admin") == Some("0")
+}
+
+/// `value` with `NeedsAdmin` when it is `unknown`, the run had no administrator right, and
+/// `gated` says that the read is one that needs it.
+fn needs_admin(value: ControlValue, gated: bool) -> Reading {
+    let causes = if gated && value == "unknown" && without_admin() {
+        vec![Cause::NeedsAdmin]
+    } else {
+        Vec::new()
+    };
+    Reading { value, causes }
 }
 
 pub fn os_supported() -> ControlValue {
@@ -151,10 +188,13 @@ pub fn os_supported() -> ControlValue {
         .into()
 }
 
-pub fn os_patch_age_days() -> ControlValue {
-    parse_patch_age(
-        value("patch_date").unwrap_or_default(),
-        time::OffsetDateTime::now_utc().date(),
+pub fn os_patch_age_days() -> Reading {
+    needs_admin(
+        parse_patch_age(
+            value("patch_date").unwrap_or_default(),
+            time::OffsetDateTime::now_utc().date(),
+        ),
+        true,
     )
 }
 
@@ -216,8 +256,11 @@ pub fn web_protection() -> ControlValue {
     .into()
 }
 
-pub fn preboot_auth() -> ControlValue {
-    parse_preboot(value("preboot").unwrap_or_default()).into()
+pub fn preboot_auth() -> Reading {
+    needs_admin(
+        parse_preboot(value("preboot").unwrap_or_default()).into(),
+        true,
+    )
 }
 
 pub fn antimalware_signature_age_days() -> ControlValue {
@@ -228,34 +271,46 @@ pub fn antimalware_full_scan_age_days() -> ControlValue {
     number("full_scan_days", 3650, false)
 }
 
-pub fn log_oldest_record_days() -> ControlValue {
-    parse_retention(value("log_retention").unwrap_or_default())
+pub fn log_oldest_record_days() -> Reading {
+    needs_admin(
+        parse_retention(value("log_retention").unwrap_or_default()),
+        true,
+    )
 }
 
 /// `log_oldest_record_days@3`: the age of the oldest record, or `since_install` when the logs
 /// reach back to the Windows install and were never cleared. `declared` tells whether the output
 /// of the rule lists `since_install`. The decision uses nothing else from the manifest.
-pub fn log_oldest_record_days_v3(declared: bool) -> ControlValue {
-    parse_retention_v3(
-        value("log_retention").unwrap_or_default(),
-        value("log_oldest_epochs").unwrap_or_default(),
-        value("os_install_epoch").unwrap_or_default(),
-        value("log_clear_events").unwrap_or_default(),
-        time::OffsetDateTime::now_utc(),
-        declared,
+pub fn log_oldest_record_days_v3(declared: bool) -> Reading {
+    needs_admin(
+        parse_retention_v3(
+            value("log_retention").unwrap_or_default(),
+            value("log_oldest_epochs").unwrap_or_default(),
+            value("os_install_epoch").unwrap_or_default(),
+            value("log_clear_events").unwrap_or_default(),
+            time::OffsetDateTime::now_utc(),
+            declared,
+        ),
+        true,
     )
 }
 
-pub fn process_audit() -> ControlValue {
-    parse_process_audit(value("process_audit").unwrap_or_default()).into()
+pub fn process_audit() -> Reading {
+    needs_admin(
+        parse_process_audit(value("process_audit").unwrap_or_default()).into(),
+        true,
+    )
 }
 
 pub fn powershell_logging() -> ControlValue {
     parse_logging(value("powershell_logging").unwrap_or_default()).into()
 }
 
-pub fn log_cleared() -> ControlValue {
-    parse_log_cleared(value("log_cleared").unwrap_or_default())
+pub fn log_cleared() -> Reading {
+    needs_admin(
+        parse_log_cleared(value("log_cleared").unwrap_or_default()),
+        true,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -558,40 +613,59 @@ fn screen_saver_lock(active: Option<&str>, secure: Option<&str>, timeout: Option
 
 #[cfg(test)]
 fn parse_screen_savers(data: &str) -> &'static str {
-    screen_savers_lock(data).bucket()
+    screen_savers_lock(data).0.bucket()
 }
 
-/// The weakest screen saver lock of the users in `data`. A saver whose program is missing locks
-/// nothing, and one that cannot be judged makes the whole answer unknown.
-fn screen_savers_lock(data: &str) -> Lock {
+/// The weakest screen saver lock of the users in `data`, and the facts that decide it: those of
+/// the user whose saver is the weakest. A saver whose program is missing locks nothing, and one
+/// that cannot be judged makes the whole answer unknown, with no cause.
+fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
     if data.is_empty() {
-        return Lock::Unknown;
+        return (Lock::Unknown, Vec::new());
     }
     let mut weakest = Lock::Seconds(0);
+    let mut causes = Vec::new();
     for user in data.split(';') {
         let fields: Vec<_> = user.split('|').collect();
         let [active, secure, timeout, executable] = fields.as_slice() else {
-            return Lock::Unknown;
+            return (Lock::Unknown, Vec::new());
         };
-        let lock = match (*active, *executable) {
-            ("!", _) => Lock::Unknown,
+        let (lock, user_causes) = match (*active, *executable) {
+            ("!", _) => (Lock::Unknown, Vec::new()),
             // Windows starts no saver without an active flag or a saver program, so nothing locks.
-            ("", _) | (_, "none") => Lock::None,
+            ("", _) | (_, "none") => (Lock::None, vec![Cause::SaverNone]),
             _ => {
                 let lock = screen_saver_lock(Some(active), Some(secure), Some(timeout));
                 match (lock, *executable) {
-                    (Lock::None | Lock::Unknown, _) | (_, "valid") => lock,
-                    (_, "missing") => Lock::None,
-                    _ => Lock::Unknown,
+                    (Lock::None | Lock::Unknown, _) | (_, "valid") => {
+                        (lock, saver_causes(lock, active, secure))
+                    }
+                    (_, "missing") => (Lock::None, vec![Cause::SaverFileMissing]),
+                    _ => (Lock::Unknown, Vec::new()),
                 }
             }
         };
         if lock == Lock::Unknown {
-            return Lock::Unknown;
+            return (Lock::Unknown, Vec::new());
         }
-        weakest = weakest.weaker(lock);
+        let combined = weakest.weaker(lock);
+        if combined == lock && combined != weakest {
+            causes = user_causes;
+        }
+        weakest = combined;
     }
-    weakest
+    (weakest, causes)
+}
+
+/// Why a readable screen saver gives `lock`: the setting that decides.
+fn saver_causes(lock: Lock, active: &str, secure: &str) -> Vec<Cause> {
+    match (lock, active, secure) {
+        (Lock::None, "0", _) => vec![Cause::SaverOff],
+        (Lock::None, "1", "0") => vec![Cause::SaverNotSecure],
+        (Lock::None, ..) => vec![Cause::SaverNeverStarts],
+        (Lock::Seconds(secs), ..) => vec![Cause::SaverWait { secs }],
+        (Lock::Unknown, ..) => Vec::new(),
+    }
 }
 
 struct Lifecycle {
@@ -1381,7 +1455,7 @@ mod tests {
             ("1|1|300|valid;!|!|!|unknown", "unknown".into()),
             ("", "unknown".into()),
         ] {
-            assert_eq!(screen_savers_lock(data).minutes(), expected, "{data}");
+            assert_eq!(screen_savers_lock(data).0.minutes(), expected, "{data}");
         }
     }
 
@@ -1648,6 +1722,196 @@ mod v31_tests {
         ] {
             assert_eq!(parse_log_cleared(text), "unknown");
         }
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    use contract_adapter::with_values;
+
+    /// A batch with a machine policy value and the screen saver records of the users.
+    fn lock_of(policy: &str, savers: &str) -> (&'static str, Vec<Cause>) {
+        let text = format!("lock_policy\t{policy}\nscreen_savers\t{savers}\n");
+        let reading = with_values(&text, screen_lock);
+        (
+            match &reading.value {
+                ControlValue::Text(text) => match text.as_str() {
+                    "none" => "none",
+                    "unknown" => "unknown",
+                    "le_5min" => "le_5min",
+                    "le_15min" => "le_15min",
+                    "gt_15min" => "gt_15min",
+                    other => panic!("{other}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            reading.causes,
+        )
+    }
+
+    #[test]
+    fn a_policy_that_locks_the_computer_is_the_cause_whatever_the_saver_says() {
+        assert_eq!(
+            lock_of("300", "1|1|600|valid"),
+            ("le_5min", vec![Cause::LockPolicy { secs: 300 }])
+        );
+        assert_eq!(
+            lock_of("1200", ""),
+            ("gt_15min", vec![Cause::LockPolicy { secs: 1200 }])
+        );
+    }
+
+    #[test]
+    fn no_screen_saver_is_the_cause_of_none_on_a_default_windows() {
+        // Tom's computer: the key says no saver. Without the key or with the program none.
+        assert_eq!(lock_of("0", "||300|none"), ("none", vec![Cause::SaverNone]));
+        assert_eq!(lock_of("", "|||none"), ("none", vec![Cause::SaverNone]));
+        assert_eq!(
+            lock_of("0", "1|1|300|none"),
+            ("none", vec![Cause::SaverNone])
+        );
+    }
+
+    #[test]
+    fn a_screen_saver_that_is_off_or_asks_for_no_password_or_never_starts_says_so() {
+        assert_eq!(
+            lock_of("0", "0|1|300|valid"),
+            ("none", vec![Cause::SaverOff])
+        );
+        assert_eq!(
+            lock_of("0", "1|0|300|valid"),
+            ("none", vec![Cause::SaverNotSecure])
+        );
+        assert_eq!(
+            lock_of("0", "1|1|0|valid"),
+            ("none", vec![Cause::SaverNeverStarts])
+        );
+    }
+
+    #[test]
+    fn a_screen_saver_that_locks_late_names_its_wait() {
+        assert_eq!(
+            lock_of("0", "1|1|1200|valid"),
+            ("gt_15min", vec![Cause::SaverWait { secs: 1200 }])
+        );
+        assert_eq!(
+            lock_of("0", "1|1|300|valid"),
+            ("le_5min", vec![Cause::SaverWait { secs: 300 }])
+        );
+    }
+
+    #[test]
+    fn a_screen_saver_program_that_is_gone_is_the_cause_of_none() {
+        assert_eq!(
+            lock_of("0", "1|1|300|missing"),
+            ("none", vec![Cause::SaverFileMissing])
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_has_no_cause() {
+        for (policy, savers) in [
+            ("!", "1|1|300|valid"),
+            ("x", "1|1|300|valid"),
+            ("0", "!|1|300|valid"),
+            ("0", "1|1|abc|valid"),
+            ("0", "1|1|300|unknown"),
+            ("0", "1|1|300"),
+            ("0", ""),
+        ] {
+            assert_eq!(
+                lock_of(policy, savers),
+                ("unknown", Vec::new()),
+                "{policy} {savers}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_several_users_the_weakest_saver_gives_the_cause() {
+        // The user with no saver decides, whichever place the user has.
+        for savers in ["1|1|300|valid;||0|none", "||0|none;1|1|300|valid"] {
+            assert_eq!(
+                lock_of("0", savers),
+                ("none", vec![Cause::SaverNone]),
+                "{savers}"
+            );
+        }
+        // The longer wait decides among savers that lock.
+        for savers in [
+            "1|1|300|valid;1|1|1200|valid",
+            "1|1|1200|valid;1|1|300|valid",
+        ] {
+            assert_eq!(
+                lock_of("0", savers),
+                ("gt_15min", vec![Cause::SaverWait { secs: 1200 }]),
+                "{savers}"
+            );
+        }
+    }
+
+    #[test]
+    fn minutes_keep_the_same_causes() {
+        let reading = with_values(
+            "lock_policy\t0\nscreen_savers\t||0|none\n",
+            screen_lock_minutes,
+        );
+        assert_eq!(reading.value, "none");
+        assert_eq!(reading.causes, vec![Cause::SaverNone]);
+    }
+
+    /// The reads that need an administrator, with a batch value that stands for a read that gave
+    /// nothing.
+    /// The key of the batch, the check, and the batch value of a read that gave nothing.
+    type Gate = (&'static str, fn() -> Reading, &'static str);
+
+    fn gated() -> [Gate; 6] {
+        [
+            ("preboot", preboot_auth, ""),
+            ("log_retention", log_oldest_record_days, ""),
+            ("process_audit", process_audit, ""),
+            ("log_cleared", log_cleared, "unknown"),
+            ("patch_date", os_patch_age_days, ""),
+            ("bitlocker", disk_encryption, "0"),
+        ]
+    }
+
+    #[test]
+    fn an_unknown_value_of_a_run_without_the_administrator_right_needs_it() {
+        for (key, check, nothing) in gated() {
+            let reading = with_values(&format!("admin\t0\n{key}\t{nothing}\n"), check);
+            assert_eq!(reading.value, "unknown", "{key}");
+            assert_eq!(reading.causes, vec![Cause::NeedsAdmin], "{key}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_value_of_an_administrator_run_does_not_blame_the_right() {
+        for (key, check, nothing) in gated() {
+            let reading = with_values(&format!("admin\t1\n{key}\t{nothing}\n"), check);
+            assert_eq!(reading.value, "unknown", "{key}");
+            assert!(reading.causes.is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_batch_that_does_not_say_who_ran_it_blames_nobody() {
+        for (key, check, nothing) in gated() {
+            let reading = with_values(&format!("{key}\t{nothing}\n"), check);
+            assert!(reading.causes.is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_was_read_has_no_cause_even_without_the_right() {
+        let reading = with_values("admin\t0\nbitlocker\t1\n", disk_encryption);
+        assert_eq!(reading.value, "full");
+        assert!(reading.causes.is_empty());
+        // Any code but 0 is a read: the Shell property of a standard user is 0 for every state.
+        let reading = with_values("admin\t0\nbitlocker\t9\n", disk_encryption);
+        assert_eq!(reading.value, "unknown");
+        assert!(reading.causes.is_empty());
     }
 }
 

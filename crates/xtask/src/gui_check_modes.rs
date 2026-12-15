@@ -69,6 +69,21 @@ const CASES: &[Case] = &[
         langs: &["en", "cs"],
     },
     Case {
+        script: "why_windows",
+        sample: Some("why-windows"),
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "why_policy",
+        sample: Some("why-policy"),
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "why_admin",
+        sample: Some("why-admin"),
+        langs: &["cs", "en"],
+    },
+    Case {
         script: "rules_explain",
         sample: None,
         langs: &["cs", "en"],
@@ -290,13 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_92_distinct_runs() {
+    fn test_full_matrix_has_116_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 92);
+        assert_eq!(runs.len(), 116);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 92);
+        assert_eq!(unique.len(), 116);
     }
 
     #[test]
@@ -350,15 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn test_only_lock_hint_sets_the_lock_sample() {
+    fn test_only_the_scripts_with_a_sample_set_one() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
         let with_sample: Vec<&Run> = runs
             .iter()
             .filter(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE").is_some())
             .collect();
-        assert_eq!(with_sample.len(), 4 + 8);
+        // lock_hint (cs: 4), fix_buttons (en, cs: 8), and the three why_ scripts (en, cs: 24).
+        assert_eq!(with_sample.len(), 4 + 8 + 24);
         assert!(with_sample.iter().all(|run| {
-            run.name.starts_with("lock_hint/") || run.name.starts_with("fix_buttons/")
+            run.name.starts_with("lock_hint/")
+                || run.name.starts_with("fix_buttons/")
+                || run.name.starts_with("why_")
         }));
     }
 

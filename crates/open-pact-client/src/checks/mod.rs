@@ -1,5 +1,6 @@
 mod browsers;
 mod buckets;
+mod cause;
 mod common;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod exec;
@@ -28,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_config::DeviceConfig;
 
-pub use hints::fix_hint_for_rule_requiring;
+pub use cause::{Cause, Pane};
+pub use hints::{Fix, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring};
 #[cfg(target_os = "macos")]
 pub use {
     buckets::Lock,
@@ -130,7 +132,30 @@ pub(crate) struct CheckInput<'a> {
     pub(crate) run: Run<'a>,
 }
 
-type CheckFn = for<'a> fn(&CheckInput<'a>) -> ControlValue;
+/// What one check read: the value that is signed and the facts behind it. A check with nothing to
+/// say beyond its value returns it with `.into()`.
+pub(crate) struct Reading {
+    pub(crate) value: ControlValue,
+    pub(crate) causes: Vec<Cause>,
+}
+
+impl From<ControlValue> for Reading {
+    fn from(value: ControlValue) -> Self {
+        Reading {
+            value,
+            causes: Vec::new(),
+        }
+    }
+}
+
+/// What one run of the checks found: the values, which are signed, and apart from them the causes,
+/// which are not. `causes` holds only the controls that have at least one cause.
+pub(crate) struct Found {
+    pub(crate) results: BTreeMap<String, ControlValue>,
+    pub(crate) causes: BTreeMap<String, Vec<Cause>>,
+}
+
+type CheckFn = for<'a> fn(&CheckInput<'a>) -> Reading;
 type Registry = &'static [(&'static str, CheckFn)];
 
 struct OsRegistry {
@@ -139,10 +164,28 @@ struct OsRegistry {
     not_applicable: &'static [&'static str],
 }
 
+/// A check that needs nothing from the input and reads only a value.
 macro_rules! ignore_input {
+    ($check:expr) => {
+        |_: &CheckInput<'_>| {
+            let value: ControlValue = ($check)();
+            Reading::from(value)
+        }
+    };
+}
+
+/// A check that needs nothing from the input and returns its causes too.
+#[cfg(any(target_os = "windows", test))]
+macro_rules! reading {
     ($check:expr) => {
         |_: &CheckInput<'_>| ($check)()
     };
+}
+
+/// A reading with a value and no causes.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn plain(value: impl Into<ControlValue>) -> Reading {
+    Reading::from(value.into())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -153,12 +196,12 @@ const MACOS: Registry = &[
         ignore_input!(macos_v3::antimalware_realtime),
     ),
     ("antimalware_active_threats", |input| {
-        match check_version(input, "antimalware_active_threats") {
+        plain(match check_version(input, "antimalware_active_threats") {
             // XProtect keeps no inventory of current threats. Version 2 stays registered, so that
             // a manifest that names it stays valid, and never proves a count.
             2 => common::unknown(),
             _ => common::not_applicable(),
-        }
+        })
     }),
     ("work_account", ignore_input!(macos_v3::work_account)),
     ("uptime_days", ignore_input!(macos_v3::uptime_days)),
@@ -170,10 +213,10 @@ const MACOS: Registry = &[
     ("sip_enabled", ignore_input!(|| macos::sip_enabled().into())),
     ("gatekeeper", ignore_input!(|| macos::gatekeeper().into())),
     ("screen_lock", |input| {
-        match check_version(input, "screen_lock") {
+        plain(match check_version(input, "screen_lock") {
             2 => macos::screen_lock_minutes(),
             _ => macos::screen_lock().into(),
-        }
+        })
     }),
     (
         "os_supported",
@@ -188,28 +231,30 @@ const MACOS: Registry = &[
         ignore_input!(|| macos::antimalware_active().into()),
     ),
     ("preboot_auth", ignore_input!(macos_v3::preboot_auth)),
-    (
-        "antimalware_signature_age_days",
-        |input| match check_version(input, "antimalware_signature_age_days") {
-            2 => macos_v3::antimalware_signature_age_days_v2(),
-            _ => macos_v3::antimalware_signature_age_days(),
-        },
-    ),
-    (
-        "antimalware_full_scan_age_days",
-        |input| match check_version(input, "antimalware_full_scan_age_days") {
-            2 => macos_v3::antimalware_full_scan_age_days(),
-            _ => common::not_applicable(),
-        },
-    ),
+    ("antimalware_signature_age_days", |input| {
+        plain(
+            match check_version(input, "antimalware_signature_age_days") {
+                2 => macos_v3::antimalware_signature_age_days_v2(),
+                _ => macos_v3::antimalware_signature_age_days(),
+            },
+        )
+    }),
+    ("antimalware_full_scan_age_days", |input| {
+        plain(
+            match check_version(input, "antimalware_full_scan_age_days") {
+                2 => macos_v3::antimalware_full_scan_age_days(),
+                _ => common::not_applicable(),
+            },
+        )
+    }),
     ("web_protection", |input| {
-        macos_v3::web_protection(input.run)
+        plain(macos_v3::web_protection(input.run))
     }),
     ("log_oldest_record_days", |input| {
-        match check_version(input, "log_oldest_record_days") {
+        plain(match check_version(input, "log_oldest_record_days") {
             2 | 3 => macos_v3::log_oldest_record_days(),
             _ => common::not_applicable(),
-        }
+        })
     }),
     ("process_audit", ignore_input!(common::not_applicable)),
     ("remote_wipe", ignore_input!(macos_v3::remote_wipe)),
@@ -237,10 +282,10 @@ const LINUX: Registry = &[
     ("sip_enabled", ignore_input!(common::not_applicable)),
     ("gatekeeper", ignore_input!(common::not_applicable)),
     ("screen_lock", |input| {
-        match check_version(input, "screen_lock") {
+        plain(match check_version(input, "screen_lock") {
             2 => linux::screen_lock_minutes(),
             _ => linux::screen_lock().into(),
-        }
+        })
     }),
     (
         "os_supported",
@@ -291,7 +336,7 @@ const WINDOWS: Registry = &[
     ),
     ("work_account", ignore_input!(windows::work_account)),
     ("uptime_days", ignore_input!(windows::uptime_days)),
-    ("disk_encryption", ignore_input!(windows::disk_encryption)),
+    ("disk_encryption", reading!(windows::disk_encryption)),
     ("firewall", ignore_input!(windows::firewall)),
     ("sip_enabled", ignore_input!(common::not_applicable)),
     ("gatekeeper", ignore_input!(common::not_applicable)),
@@ -302,10 +347,7 @@ const WINDOWS: Registry = &[
         }
     }),
     ("os_supported", ignore_input!(windows::os_supported)),
-    (
-        "os_patch_age_days",
-        ignore_input!(windows::os_patch_age_days),
-    ),
+    ("os_patch_age_days", reading!(windows::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
     ("auto_login", ignore_input!(windows::auto_login)),
     ("secure_boot", ignore_input!(windows::secure_boot)),
@@ -313,7 +355,7 @@ const WINDOWS: Registry = &[
         "antimalware_active",
         ignore_input!(windows::antimalware_active),
     ),
-    ("preboot_auth", ignore_input!(windows::preboot_auth)),
+    ("preboot_auth", reading!(windows::preboot_auth)),
     (
         "antimalware_signature_age_days",
         ignore_input!(windows::antimalware_signature_age_days),
@@ -329,13 +371,13 @@ const WINDOWS: Registry = &[
             _ => windows::log_oldest_record_days(),
         }
     }),
-    ("process_audit", ignore_input!(windows::process_audit)),
+    ("process_audit", reading!(windows::process_audit)),
     ("remote_wipe", ignore_input!(common::not_applicable)),
     (
         "powershell_logging",
         ignore_input!(windows::powershell_logging),
     ),
-    ("log_cleared", ignore_input!(windows::log_cleared)),
+    ("log_cleared", reading!(windows::log_cleared)),
     (
         "password_min_length",
         ignore_input!(windows::password_min_length),
@@ -464,18 +506,18 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ),
         ("work_account", windows::work_account),
         ("uptime_days", windows::uptime_days),
-        ("disk_encryption", windows::disk_encryption),
+        ("disk_encryption", || windows::disk_encryption().value),
         ("firewall", windows::firewall),
         ("sip_enabled", common::not_applicable),
         ("gatekeeper", common::not_applicable),
-        ("screen_lock", windows::screen_lock),
+        ("screen_lock", || windows::screen_lock().value),
         ("os_supported", windows::os_supported),
-        ("os_patch_age_days", windows::os_patch_age_days),
+        ("os_patch_age_days", || windows::os_patch_age_days().value),
         ("password_set", common::unknown),
         ("auto_login", windows::auto_login),
         ("secure_boot", windows::secure_boot),
         ("antimalware_active", windows::antimalware_active),
-        ("preboot_auth", windows::preboot_auth),
+        ("preboot_auth", || windows::preboot_auth().value),
         (
             "antimalware_signature_age_days",
             windows::antimalware_signature_age_days,
@@ -485,11 +527,13 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
             windows::antimalware_full_scan_age_days,
         ),
         ("web_protection", windows::web_protection),
-        ("log_oldest_record_days", windows::log_oldest_record_days),
-        ("process_audit", windows::process_audit),
+        ("log_oldest_record_days", || {
+            windows::log_oldest_record_days().value
+        }),
+        ("process_audit", || windows::process_audit().value),
         ("remote_wipe", common::not_applicable),
         ("powershell_logging", windows::powershell_logging),
-        ("log_cleared", windows::log_cleared),
+        ("log_cleared", || windows::log_cleared().value),
         ("password_min_length", windows::password_min_length),
     ];
     match os {
@@ -502,20 +546,24 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
 /// A check that waits for a system tool for seconds. It starts first, on a thread of its own.
 const SLOW: &[&str] = &["antimalware_signature_age_days"];
 
-/// Runs the registered checks whose id is in `ids`, and no other.
+/// Runs the registered checks whose id is in `ids`, and no other. A cause stays only for a value
+/// that the control does not accept: a passing control has nothing to explain.
 pub(crate) fn run(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
     run: Run<'_>,
-) -> BTreeMap<String, ControlValue> {
+) -> Found {
     // The checks do not depend on each other and some wait for a system tool for seconds. A slow
     // one starts first, on a thread of its own, and the others run beside it, so the run takes
     // as long as the slowest tool and not as long as all of them. The rest stay on this thread:
     // a test fixture of a reader is local to the thread that sets it.
     std::thread::scope(|scope| {
         let mut slow = Vec::new();
-        let mut values = BTreeMap::new();
+        let mut found = Found {
+            results: BTreeMap::new(),
+            causes: BTreeMap::new(),
+        };
         let mut checked = Vec::new();
         for (id, check) in registry(os).checks {
             let Some(control) = controls.iter().find(|control| control.id == *id) else {
@@ -527,10 +575,20 @@ pub(crate) fn run(
                 run,
             };
             let one = move || {
-                if requires_only_not_applicable(control, os) {
-                    ControlValue::from("n/a")
+                let reading = if requires_only_not_applicable(control, os) {
+                    Reading::from(ControlValue::from("n/a"))
                 } else {
-                    std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into())
+                    std::panic::catch_unwind(|| check(&input))
+                        .unwrap_or_else(|_| Reading::from(ControlValue::from("unknown")))
+                };
+                let passes = control
+                    .required
+                    .get(&os)
+                    .is_some_and(|required| required.contains(&reading.value));
+                if passes {
+                    Reading::from(reading.value)
+                } else {
+                    reading
                 }
             };
             if SLOW.contains(id) {
@@ -540,16 +598,27 @@ pub(crate) fn run(
             }
         }
         for (id, one) in checked {
-            values.insert((*id).to_string(), one());
+            found.keep(id, one());
         }
-        for (id, value) in slow {
-            values.insert(
-                id.to_string(),
-                value.join().unwrap_or_else(|_| "unknown".into()),
+        for (id, reading) in slow {
+            found.keep(
+                id,
+                reading
+                    .join()
+                    .unwrap_or_else(|_| Reading::from(ControlValue::from("unknown"))),
             );
         }
-        values
+        found
     })
+}
+
+impl Found {
+    fn keep(&mut self, id: &str, reading: Reading) {
+        if !reading.causes.is_empty() {
+            self.causes.insert(id.to_owned(), reading.causes);
+        }
+        self.results.insert(id.to_owned(), reading.value);
+    }
 }
 
 #[cfg(test)]
@@ -568,7 +637,7 @@ mod tests {
                 controls.push(control);
             }
         }
-        run(os, &controls, None, Run::Foreground)
+        run(os, &controls, None, Run::Foreground).results
     }
 
     #[test]
@@ -632,7 +701,7 @@ mod tests {
             .filter(|control| control.id == "firewall")
             .cloned()
             .collect::<Vec<_>>();
-        let ran = run(Os::Windows, &controls, None, Run::Foreground);
+        let ran = run(Os::Windows, &controls, None, Run::Foreground).results;
         assert_eq!(ran.into_keys().collect::<Vec<_>>(), ["firewall"]);
     }
 
@@ -642,7 +711,7 @@ mod tests {
             Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
         let mut control = manifest.body().controls[0].clone();
         control.id = "antimalware_signature_age_days".to_string();
-        let ran = run(Os::Linux, &[control], None, Run::Foreground);
+        let ran = run(Os::Linux, &[control], None, Run::Foreground).results;
         assert_eq!(
             ran.into_keys().collect::<Vec<_>>(),
             ["antimalware_signature_age_days"]
@@ -671,7 +740,11 @@ mod tests {
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
-            assert_eq!(run(os, &controls, None, Run::Foreground), expected, "{os}");
+            assert_eq!(
+                run(os, &controls, None, Run::Foreground).results,
+                expected,
+                "{os}"
+            );
         }
     }
 
@@ -688,7 +761,7 @@ mod tests {
         assert_eq!(control.check, "builtin:screen_lock@2");
         // Off its own OS every check reads unknown; the value is the same for both versions there.
         for os in Os::ALL {
-            let value = run(os, std::slice::from_ref(control), None, Run::Foreground);
+            let value = run(os, std::slice::from_ref(control), None, Run::Foreground).results;
             assert!(value.contains_key("screen_lock"), "{os}");
         }
         assert_eq!(
@@ -749,6 +822,7 @@ mod tests {
                         None,
                         Run::Foreground,
                     )
+                    .results
                 })
             };
             assert_eq!(v2(&complete)[id], expected, "{id}");
@@ -761,13 +835,14 @@ mod tests {
                     None,
                     Run::Foreground,
                 )
+                .results
             });
             assert_eq!(v1[id], "n/a", "{id}");
             // Off macOS both versions run the same check.
             for os in [Os::Linux, Os::Windows] {
                 assert_eq!(
-                    run(os, std::slice::from_ref(&first), None, Run::Foreground),
-                    run(os, std::slice::from_ref(&later), None, Run::Foreground),
+                    run(os, std::slice::from_ref(&first), None, Run::Foreground).results,
+                    run(os, std::slice::from_ref(&later), None, Run::Foreground).results,
                     "{id} {os}"
                 );
             }
@@ -814,6 +889,7 @@ mod tests {
                     None,
                     Run::Foreground,
                 )
+                .results
             })
         };
         assert_eq!(on_macos(&later, &text)[id], ControlValue::Integer(12));
@@ -841,8 +917,8 @@ mod tests {
         // Off macOS both versions run the same check.
         for os in [Os::Linux, Os::Windows] {
             assert_eq!(
-                run(os, std::slice::from_ref(&first), None, Run::Foreground),
-                run(os, std::slice::from_ref(&later), None, Run::Foreground),
+                run(os, std::slice::from_ref(&first), None, Run::Foreground).results,
+                run(os, std::slice::from_ref(&later), None, Run::Foreground).results,
                 "{os}"
             );
         }
@@ -944,6 +1020,36 @@ mod tests {
             println!("{id} = {value}");
         }
         println!("elapsed {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_cause_stays_only_for_a_value_that_the_control_does_not_accept() {
+        let manifest =
+            Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
+        let control = manifest.body().control("screen_lock").unwrap().clone();
+        let found = |savers: &str| {
+            let batch = format!("lock_policy\t0\nscreen_savers\t{savers}\n");
+            windows::contract_adapter::with_values(&batch, || {
+                run(
+                    Os::Windows,
+                    std::slice::from_ref(&control),
+                    None,
+                    Run::Foreground,
+                )
+            })
+        };
+        // No saver: the value fails, so its cause is kept, apart from the value.
+        let failing = found("||0|none");
+        assert_eq!(failing.results["screen_lock"], "none");
+        assert_eq!(failing.causes["screen_lock"], vec![Cause::SaverNone]);
+        // A saver that locks in 5 minutes passes: nothing to explain.
+        let passing = found("1|1|300|valid");
+        assert_eq!(passing.results["screen_lock"], "le_5min");
+        assert!(passing.causes.is_empty());
+        // Unreadable: a value that fails, with no cause to give.
+        let unknown = found("!|1|300|valid");
+        assert_eq!(unknown.results["screen_lock"], "unknown");
+        assert!(unknown.causes.is_empty());
     }
 }
 

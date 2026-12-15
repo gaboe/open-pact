@@ -107,6 +107,9 @@ pub struct ScheduleEvidence {
     /// result of the job: the job may have measured without sending, so the last claim can be older.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub system_job_results: std::collections::BTreeMap<String, open_pact_core::ControlValue>,
+    /// What the SYSTEM job found behind the values of `system_job_results` that fail.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub system_job_causes: std::collections::BTreeMap<String, Vec<crate::checks::Cause>>,
     /// The SYSTEM task that a pending choice waits for. `job_status` stays the job that runs now.
     pub pending_job_status: Option<JobStatus>,
     /// The machine client of a SYSTEM job, which is a fact of its own beside the task.
@@ -338,6 +341,7 @@ async fn collect_with_pending(
                 && config.run_as == crate::device_config::RunAs::System,
             system_job_last_check: None,
             system_job_results: Default::default(),
+            system_job_causes: Default::default(),
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -1229,11 +1233,13 @@ impl Report {
             .last_check()
             .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
             .map(timestamp);
-        self.schedule.system_job_results = if inspection.is_system() {
+        let seen = if inspection.is_system() {
             crate::schedule::read_system_job_results(home)
         } else {
             Default::default()
         };
+        self.schedule.system_job_results = seen.values;
+        self.schedule.system_job_causes = seen.causes;
         self.schedule.machine_client = inspection.machine_state();
         self.schedule.machine_fix = inspection.machine_fix();
         self.schedule.job_fix = inspection

@@ -715,6 +715,16 @@ pub struct IssueWords {
     pub fixed_waiting: &'static str,
     /// The pill of an item that still needs a fix.
     pub to_fix: &'static str,
+    /// The pill of an item whose value only a check run as an administrator can read.
+    pub needs_admin: &'static str,
+    /// The label over the causes of an item: why the control fails.
+    pub why_label: &'static str,
+    /// The label over the steps of an item: what to set.
+    pub fix_label: &'static str,
+    /// The button that copies a command. After the copy it shows the chrome words for two seconds.
+    pub copy_command: &'static str,
+    /// The button that opens the page of the system settings that the steps name.
+    pub open_settings: &'static str,
     /// The two column labels of an item card, and the time of the check under its value.
     pub now_label: &'static str,
     pub required_label: &'static str,
@@ -1322,6 +1332,11 @@ pub(crate) mod wording_checks {
             EN.issue.not_checked_yet,
             EN.issue.press_check_now,
             EN.issue.fixed_waiting,
+            EN.issue.needs_admin,
+            EN.issue.why_label,
+            EN.issue.fix_label,
+            EN.issue.copy_command,
+            EN.issue.open_settings,
             EN.issue.fixes_wait,
             EN.issue.pending_title,
             EN.issue.pending_body,
@@ -1619,6 +1634,11 @@ pub(crate) mod wording_checks {
             (EN.issue.press_check_now, CS.issue.press_check_now),
             (EN.issue.fixed_waiting, CS.issue.fixed_waiting),
             (EN.issue.to_fix, CS.issue.to_fix),
+            (EN.issue.needs_admin, CS.issue.needs_admin),
+            (EN.issue.why_label, CS.issue.why_label),
+            (EN.issue.fix_label, CS.issue.fix_label),
+            (EN.issue.copy_command, CS.issue.copy_command),
+            (EN.issue.open_settings, CS.issue.open_settings),
             (EN.issue.now_label, CS.issue.now_label),
             (EN.issue.required_label, CS.issue.required_label),
             (EN.issue.fixes_wait, CS.issue.fixes_wait),
@@ -2501,7 +2521,7 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/status.rs");
     const HINTS_SOURCE: &str =
         include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
-    const SOURCES: [&str; 36] = [
+    const SOURCES: [&str; 37] = [
         STATUS_SOURCE,
         HINTS_SOURCE,
         include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
@@ -2530,6 +2550,7 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/machine.rs"),
         include_str!("../../../../../crates/open-pact-client/src/windows_key.rs"),
         include_str!("../../../../../crates/open-pact-client/src/json_out.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/checks/cause.rs"),
         include_str!("../../../../../crates/open-pact-core/src/manifest.rs"),
         include_str!("../lib.rs"),
         include_str!("../client.rs"),
@@ -3294,6 +3315,63 @@ mod retarget_words_tests {
             assert!(!text.contains(&format!("{done:?}")), "{text}");
             assert!(!text.split_whitespace().any(|word| word == "the"), "{text}");
             assert_ne!(text, (EN.engine.retarget_done)(done), "{text}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod cause_words_tests {
+    use super::*;
+    use open_pact_client::Cause;
+    use open_pact_core::{Accepted, Maximum, Os};
+
+    /// Every sentence that the library writes for a cause, and the steps it builds from them, in
+    /// English as the client writes them.
+    fn sentences() -> Vec<String> {
+        let mut texts: Vec<String> = Cause::examples()
+            .iter()
+            .map(ToString::to_string)
+            .filter(|text| !text.is_empty())
+            .collect();
+        let limit = Accepted::Max(Maximum { max: 5 });
+        for required in [Some(&limit), None] {
+            for cause in Cause::examples() {
+                let fix = open_pact_client::fix_for_rule(
+                    "builtin:screen_lock@2",
+                    "screen_lock",
+                    "none",
+                    Os::Windows,
+                    required,
+                    &[cause],
+                );
+                texts.extend(fix.map(|fix| fix.steps.into_owned()));
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn every_cause_and_its_steps_have_a_czech_text_that_leaves_no_placeholder() {
+        let texts = sentences();
+        assert!(texts.len() >= 10, "{texts:?}");
+        for english in texts {
+            let czech = library_text(&CS, &english);
+            assert_ne!(czech, english, "no Czech text for: {english}");
+            assert!(!czech.contains("{}"), "{czech}");
+            assert!(!library_text(&EN, &english).contains("{}"));
+        }
+    }
+
+    #[test]
+    fn the_words_of_the_card_differ_between_the_languages() {
+        for (english, czech) in [
+            (EN.issue.needs_admin, CS.issue.needs_admin),
+            (EN.issue.why_label, CS.issue.why_label),
+            (EN.issue.fix_label, CS.issue.fix_label),
+            (EN.issue.copy_command, CS.issue.copy_command),
+            (EN.issue.open_settings, CS.issue.open_settings),
+        ] {
+            assert_ne!(english, czech);
         }
     }
 }

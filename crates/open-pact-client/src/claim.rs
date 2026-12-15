@@ -127,6 +127,8 @@ pub(crate) struct Prepared {
     device: DeviceKey,
     os: Os,
     results: BTreeMap<String, ControlValue>,
+    /// What the checks found behind a value that fails. Never signed and never sent.
+    causes: BTreeMap<String, Vec<checks::Cause>>,
     virtualized: Option<Virtualized>,
     compliance: BTreeMap<String, bool>,
     /// Where the checks ran.
@@ -183,7 +185,7 @@ pub(crate) async fn prepare(
         &manifest,
         time::OffsetDateTime::now_utc().unix_timestamp(),
     );
-    let (results, virtualized) = {
+    let (found, virtualized) = {
         let manifest = manifest.clone();
         let config = device_config;
         tokio::task::spawn_blocking(move || {
@@ -193,15 +195,16 @@ pub(crate) async fn prepare(
                     web_protection: remembered.as_deref(),
                 },
             };
-            let results = crate::claim::collect_results(&manifest, os, config.as_ref(), run);
+            let found = crate::claim::collect_results(&manifest, os, config.as_ref(), run);
             let virtualized =
                 crate::claim::disclosable_virtualized(&manifest, crate::claim::virtualized);
-            (results, virtualized)
+            (found, virtualized)
         })
         .await
         .context("control collection task stopped")?
     };
     let measured_at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let checks::Found { results, causes } = found;
     let compliance = open_pact_core::control_compliance(&manifest, os, &results);
     Ok(Prepared {
         enrolment,
@@ -210,6 +213,7 @@ pub(crate) async fn prepare(
         device,
         os,
         results,
+        causes,
         virtualized,
         compliance,
         surface,
@@ -355,6 +359,11 @@ impl Prepared {
     /// What each check found.
     pub(crate) fn results(&self) -> &BTreeMap<String, ControlValue> {
         &self.results
+    }
+
+    /// The causes behind the values that fail, for the controls that have some.
+    pub(crate) fn causes(&self) -> &BTreeMap<String, Vec<checks::Cause>> {
+        &self.causes
     }
 
     /// The table of results.
@@ -643,7 +652,7 @@ impl Prepared {
                 for w in &warnings {
                     println!("  warning: {w}");
                 }
-                crate::claim::print_hints(manifest, &claim.results, os);
+                crate::claim::print_hints(manifest, &claim.results, &self.causes, os);
                 let vpn_key = KeyPair::from_pem(std::str::from_utf8(&crate::home_fs::read(
                     &home.file("vpn-key.pem"),
                 )?)?)?;
@@ -677,7 +686,7 @@ impl Prepared {
                 for w in &warnings {
                     println!("  warning: {w}");
                 }
-                crate::claim::print_hints(manifest, &claim.results, os);
+                crate::claim::print_hints(manifest, &claim.results, &self.causes, os);
                 (ClaimResult::Denied, reasons, warnings)
             }
         };
@@ -690,6 +699,7 @@ impl Prepared {
                 warnings,
                 reasons.clone(),
                 &claim.results,
+                &self.causes,
                 &self.compliance,
             ));
         }
@@ -859,12 +869,15 @@ pub(crate) fn collect_results(
     os: Os,
     device_config: Option<&device_config::DeviceConfig>,
     run: checks::Run<'_>,
-) -> BTreeMap<String, open_pact_core::ControlValue> {
-    disclosable(
-        manifest,
-        os,
-        checks::run(os, &manifest.body().controls, device_config, run),
-    )
+) -> checks::Found {
+    let found = checks::run(os, &manifest.body().controls, device_config, run);
+    let results = disclosable(manifest, os, found.results);
+    let causes = found
+        .causes
+        .into_iter()
+        .filter(|(id, _)| results.contains_key(id))
+        .collect();
+    checks::Found { results, causes }
 }
 
 fn disclosable(
@@ -915,17 +928,21 @@ pub(crate) fn disclosable_checkpoint(
 pub(crate) fn print_hints(
     manifest: &Manifest,
     results: &BTreeMap<String, open_pact_core::ControlValue>,
+    causes: &BTreeMap<String, Vec<checks::Cause>>,
     os: Os,
 ) {
-    for line in hint_lines(manifest, results, os) {
+    for line in hint_lines(manifest, results, causes, os) {
         println!("{line}");
     }
 }
 
-/// One `  fix <id>: <hint>` line per failing control. The hint follows the rule version.
+/// The lines of each failing control: one `  why <id>: <cause>` line per cause, then
+/// `  fix <id>: <steps>`, then `  run <id>: <command>` when the steps have a command. The steps
+/// follow the rule version and the causes.
 fn hint_lines(
     manifest: &Manifest,
     results: &BTreeMap<String, open_pact_core::ControlValue>,
+    causes: &BTreeMap<String, Vec<checks::Cause>>,
     os: Os,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -936,14 +953,26 @@ fn hint_lines(
         if required.contains(value) {
             continue;
         }
-        if let Some(hint) = checks::fix_hint_for_rule_requiring(
+        let causes = causes.get(&c.id).map_or(&[][..], Vec::as_slice);
+        let Some(fix) = checks::fix_for_rule(
             &c.check,
             &c.id,
             &value.to_string(),
             os,
             Some(required),
-        ) {
-            lines.push(format!("  fix {}: {hint}", c.id));
+            causes,
+        ) else {
+            continue;
+        };
+        for cause in causes
+            .iter()
+            .filter(|cause| **cause != checks::Cause::Other)
+        {
+            lines.push(format!("  why {}: {cause}", c.id));
+        }
+        lines.push(format!("  fix {}: {}", c.id, fix.steps));
+        if let Some(command) = &fix.command {
+            lines.push(format!("  run {}: {command}", c.id));
         }
     }
     lines
@@ -1178,7 +1207,7 @@ mod tests {
             )
             .unwrap();
             let results = BTreeMap::from([("screen_lock".to_owned(), value)]);
-            hint_lines(&manifest, &results, Os::Macos)
+            hint_lines(&manifest, &results, &BTreeMap::new(), Os::Macos)
                 .into_iter()
                 .find(|line| line.starts_with("  fix screen_lock: "))
                 .expect("a screen_lock hint")
@@ -1195,6 +1224,45 @@ mod tests {
             "{v2}"
         );
         assert!(v2.contains("add up"), "{v2}");
+    }
+
+    #[test]
+    fn the_hint_lines_of_a_failing_control_say_why_before_what_to_set() {
+        let manifest =
+            Manifest::parse(include_str!("../../../examples/manifest.toml").as_bytes()).unwrap();
+        let results = BTreeMap::from([(
+            "screen_lock".to_owned(),
+            open_pact_core::ControlValue::Text("none".into()),
+        )]);
+        let causes = BTreeMap::from([("screen_lock".to_owned(), vec![checks::Cause::SaverNone])]);
+        let lines = hint_lines(&manifest, &results, &causes, Os::Windows);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], "  why screen_lock: The screen saver is (None).");
+        assert!(
+            lines[1].starts_with("  fix screen_lock: Open the screen saver settings"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("Wait to 5 min or less"), "{}", lines[1]);
+        // A policy has a command to copy, on a line of its own.
+        let results = BTreeMap::from([(
+            "screen_lock".to_owned(),
+            open_pact_core::ControlValue::Text("gt_15min".into()),
+        )]);
+        let causes = BTreeMap::from([(
+            "screen_lock".to_owned(),
+            vec![checks::Cause::LockPolicy { secs: 1200 }],
+        )]);
+        let lines = hint_lines(&manifest, &results, &causes, Os::Windows);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].starts_with("  run screen_lock: reg add "),
+            "{}",
+            lines[2]
+        );
+        // Without a cause the lines are the fix alone.
+        let lines = hint_lines(&manifest, &results, &BTreeMap::new(), Os::Windows);
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
     #[test]

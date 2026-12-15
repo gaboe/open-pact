@@ -177,6 +177,10 @@ struct State {
     /// the ones of the last claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
+    /// What the checks found behind the values of `last_results` that fail, for the controls that
+    /// have a cause. The app shows why a value fails from it. A state of an older client has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
     /// A news the job owes besides a pass or fail change: a log event, a forced removal.
     #[serde(default)]
     event_pending: bool,
@@ -2609,6 +2613,7 @@ pub(crate) async fn tick(
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     state.last_check = Some(woke);
     state.last_results = Some(prepared.results().clone());
+    state.last_causes = Some(prepared.causes().clone()).filter(|causes| !causes.is_empty());
     state.observe_compliance(&compliance);
     state.observe_failures(&compliance, prepared.results(), now);
     state.event_pending |= state.new_events(events);
@@ -5054,21 +5059,32 @@ pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
 }
 
 /// What the SYSTEM job measured at its last check, from the same state folder: the value of each
-/// control. Empty when the state cannot be read or the job has not recorded a check yet.
-pub(crate) fn read_system_job_results(
-    home: &Home,
-) -> BTreeMap<String, open_pact_core::ControlValue> {
+/// control, and the causes behind the values that fail. Both are empty when the state cannot be
+/// read or the job has not recorded a check yet; a state of an older client has no causes.
+pub(crate) fn read_system_job_results(home: &Home) -> SystemJobResults {
     read_system_job_state(home)
-        .and_then(|seen| seen.last_results)
+        .map(|seen| SystemJobResults {
+            values: seen.last_results.unwrap_or_default(),
+            causes: seen.last_causes.unwrap_or_default(),
+        })
         .unwrap_or_default()
 }
 
-/// The two facts of the job state that the account of the job may read.
+/// What the SYSTEM job found at its last check.
+#[derive(Default)]
+pub(crate) struct SystemJobResults {
+    pub(crate) values: BTreeMap<String, open_pact_core::ControlValue>,
+    pub(crate) causes: BTreeMap<String, Vec<crate::checks::Cause>>,
+}
+
+/// The facts of the job state that the account of the job may read.
 #[derive(Deserialize)]
 struct SystemJobSeen {
     last_check: Option<i64>,
     #[serde(default)]
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
+    #[serde(default)]
+    last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
 }
 
 fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
@@ -10924,6 +10940,39 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         // A state of an older client has no results: the reader sees none, not a failure.
         let old: SystemJobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
         assert_eq!(old.last_results, None);
+        assert_eq!(old.last_causes, None);
+    }
+
+    #[test]
+    fn the_job_state_keeps_the_causes_of_the_values_that_fail() {
+        let mut state = State {
+            last_check: Some(1_800_000_000),
+            ..State::default()
+        };
+        // No cause: the key is not written at all, so the file of a client without causes and the
+        // file of a client with nothing to explain are the same.
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("last_causes")
+        );
+        state.last_causes = Some(BTreeMap::from([(
+            "screen_lock".to_owned(),
+            vec![crate::checks::Cause::SaverNone],
+        )]));
+        let text = serde_json::to_string(&state).unwrap();
+        let seen: SystemJobSeen = serde_json::from_str(&text).unwrap();
+        assert_eq!(seen.last_causes, state.last_causes);
+        let again: State = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.last_causes, state.last_causes);
+        // A kind that a newer client wrote reads as `Other`; the state still reads.
+        let newer =
+            r#"{"last_check":5,"last_causes":{"screen_lock":[{"kind":"saver_on_the_moon"}]}}"#;
+        let seen: SystemJobSeen = serde_json::from_str(newer).unwrap();
+        assert_eq!(
+            seen.last_causes.unwrap()["screen_lock"],
+            vec![crate::checks::Cause::Other]
+        );
     }
 
     /// The tests that set the console interrupt flag take this lock, so they never overlap.

@@ -94,6 +94,9 @@ pub struct ControlReport {
     pub id: String,
     pub value: ControlValue,
     pub ok: Option<bool>,
+    /// What the check found behind a value that fails. Only the device holds it: the claim does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<crate::checks::Cause>,
 }
 
 /// The facts of a claim the gateway answered.
@@ -113,6 +116,7 @@ impl ClaimReport {
         warnings: Vec<String>,
         reasons: Vec<String>,
         results: &BTreeMap<String, ControlValue>,
+        causes: &BTreeMap<String, Vec<crate::checks::Cause>>,
         compliance: &BTreeMap<String, bool>,
     ) -> Self {
         ClaimReport {
@@ -126,6 +130,7 @@ impl ClaimReport {
                     id: id.clone(),
                     value: value.clone(),
                     ok: compliance.get(id).copied(),
+                    causes: causes.get(id).cloned().unwrap_or_default(),
                 })
                 .collect(),
         }
@@ -544,5 +549,35 @@ pub(crate) mod testing {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    use crate::checks::Cause;
+
+    #[test]
+    fn a_control_report_prints_its_causes_only_when_it_has_some() {
+        let results = BTreeMap::from([
+            ("screen_lock".to_owned(), ControlValue::from("none")),
+            ("firewall".to_owned(), ControlValue::from("on")),
+        ]);
+        let causes = BTreeMap::from([("screen_lock".to_owned(), vec![Cause::SaverNone])]);
+        let report = ClaimReport::new(
+            "2026-12-15T10:00:00Z".into(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            &results,
+            &causes,
+            &BTreeMap::new(),
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        let controls = json["controls"].as_array().unwrap();
+        let lock = controls.iter().find(|c| c["id"] == "screen_lock").unwrap();
+        assert_eq!(lock["causes"], serde_json::json!([{"kind": "saver_none"}]));
+        let firewall = controls.iter().find(|c| c["id"] == "firewall").unwrap();
+        assert!(firewall.get("causes").is_none(), "{firewall}");
     }
 }

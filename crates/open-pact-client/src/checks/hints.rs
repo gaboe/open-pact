@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
+use super::cause::{Cause, Pane, lock_policy_command};
+
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
     ("antimalware_realtime", &["on"]),
@@ -29,9 +31,32 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("password_min_length", &[]),
 ];
 
-/// The hint for the control whose rule is `rule` (`builtin:<id>@2`). The rule version sets what
-/// the value measures, so a version-2 text never reaches a version-1 item. `required` is the
-/// requirement of the manifest for the control, when the caller has it.
+/// What an owner does to fix a value that fails: the steps in English, which an app words in its
+/// language, and what the app can add to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    /// The steps, in English. An app translates them with its library table.
+    pub steps: Cow<'static, str>,
+    /// A settings page that the app can open. The app maps it to a launch command of its own.
+    pub pane: Option<Pane>,
+    /// A command to copy into an administrator terminal. An app shows and copies it, and never
+    /// runs it.
+    pub command: Option<Cow<'static, str>>,
+}
+
+impl From<Cow<'static, str>> for Fix {
+    fn from(steps: Cow<'static, str>) -> Self {
+        Fix {
+            steps,
+            pane: None,
+            command: None,
+        }
+    }
+}
+
+/// The steps for the control whose rule is `rule` (`builtin:<id>@2`), without the causes. The rule
+/// version sets what the value measures, so a version-2 text never reaches a version-1 item.
+/// `required` is the requirement of the manifest for the control, when the caller has it.
 pub fn fix_hint_for_rule_requiring(
     rule: &str,
     check: &str,
@@ -39,12 +64,100 @@ pub fn fix_hint_for_rule_requiring(
     os: Os,
     required: Option<&Accepted>,
 ) -> Option<Cow<'static, str>> {
+    fix_for_rule(rule, check, value, os, required, &[]).map(|fix| fix.steps)
+}
+
+/// The fix for the control whose rule is `rule`, with the `causes` that the check found for `value`.
+/// The first cause that has a step of its own decides; without one, the text of the value decides.
+pub fn fix_for_rule(
+    rule: &str,
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+    causes: &[Cause],
+) -> Option<Fix> {
     let version = if rule == format!("builtin:{check}@2") {
         2
     } else {
         1
     };
-    fix_hint_version(check, value, os, version, required)
+    if !failing(check, value) {
+        return None;
+    }
+    causes
+        .iter()
+        .find_map(|cause| cause_fix(check, os, required, cause))
+        .or_else(|| fix_hint_version(check, value, os, version, required).map(Fix::from))
+}
+
+/// The steps of a cause, when the cause has steps of its own.
+fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) -> Option<Fix> {
+    match (check, os, cause) {
+        (_, Os::Windows, Cause::NeedsAdmin) => Some(Cow::Borrowed(NEEDS_ADMIN_STEPS).into()),
+        ("screen_lock", Os::Windows, Cause::LockPolicy { .. }) => {
+            let limit = lock_limit_minutes(required);
+            Some(Fix {
+                steps: match limit {
+                    Some(minutes) => Cow::Owned(format!(
+                        "A policy locks this computer, so the screen saver does not count. Ask IT to set the policy to {minutes} min or less, or set it as an administrator with the command below."
+                    )),
+                    None => Cow::Borrowed(
+                        "A policy locks this computer, so the screen saver does not count. Ask IT to shorten the time that the policy allows.",
+                    ),
+                },
+                pane: None,
+                command: limit
+                    .map(|minutes| Cow::Owned(lock_policy_command(u64::from(minutes) * 60))),
+            })
+        }
+        (
+            "screen_lock",
+            Os::Windows,
+            Cause::SaverNone
+            | Cause::SaverOff
+            | Cause::SaverNotSecure
+            | Cause::SaverNeverStarts
+            | Cause::SaverWait { .. }
+            | Cause::SaverFileMissing,
+        ) => Some(Fix {
+            steps: windows_saver_steps(required),
+            pane: Some(Pane::WindowsScreenSaver),
+            command: None,
+        }),
+        _ => None,
+    }
+}
+
+/// The steps that set the Windows screen saver: the setting that the check reads.
+fn windows_saver_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {minutes} min or less. Turn on 'On resume, display logon screen'. Select OK."
+        )),
+        None => Cow::Borrowed(
+            "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to the longest time that IT allows, or less. Turn on 'On resume, display logon screen'. Select OK.",
+        ),
+    }
+}
+
+/// The steps for a value that only an administrator can read. An app that builds the Background
+/// task button names it with the same text.
+pub const NEEDS_ADMIN_STEPS: &str = "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.";
+
+/// The longest screen lock time, in whole minutes, that the requirement accepts: a maximum of
+/// `screen_lock@2`, or the largest bucket of `screen_lock@1`. `None` when it names no time.
+fn lock_limit_minutes(required: Option<&Accepted>) -> Option<u32> {
+    match required? {
+        Accepted::Max(limit) => u32::try_from(limit.max).ok().filter(|minutes| *minutes > 0),
+        Accepted::Values(values) => ["le_5min", "le_15min"]
+            .into_iter()
+            .zip([5, 15])
+            .filter(|(name, _)| values.0.contains(*name))
+            .map(|(_, minutes)| minutes)
+            .max(),
+        Accepted::Min(_) => None,
+    }
 }
 
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
@@ -69,6 +182,15 @@ fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
         ),
     }
 }
+/// Whether `value` is one that the control does not accept in general. A control that is not listed
+/// has nothing to fix.
+fn failing(check: &str, value: &str) -> bool {
+    COMPLIANT
+        .iter()
+        .find(|(id, _)| *id == check)
+        .is_some_and(|(_, good)| !good.contains(&value))
+}
+
 fn fix_hint_version(
     check: &str,
     value: &str,
@@ -80,34 +202,40 @@ fn fix_hint_version(
     if check == "password_min_length" && os == Os::Windows && value != "unknown" {
         return Some(windows_length_hint(required));
     }
+    if check == "screen_lock" && os == Os::Windows && failing(check, value) && value != "unknown" {
+        return Some(windows_saver_steps(required));
+    }
     fix_hint_text(check, value, os, version).map(Cow::Borrowed)
 }
 
+/// The steps for a control whose read gave no value. Where the missing value has one usual cause, the
+/// text of the control says what to do: Linux that waits for security updates, Windows that never
+/// finished a full scan. A Windows check that needs an administrator says so. Any other control
+/// has the general text.
+fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
+    match (check, os) {
+        ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
+        ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
+        (
+            "preboot_auth"
+            | "log_oldest_record_days"
+            | "process_audit"
+            | "log_cleared"
+            | "os_patch_age_days",
+            Os::Windows,
+        ) => Some(NEEDS_ADMIN_STEPS),
+        _ => Some(
+            "This check could not read the setting. Run the check again; if it stays unknown, tell IT.",
+        ),
+    }
+}
+
 fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
-    let (_, good) = COMPLIANT.iter().find(|(id, _)| *id == check)?;
-    if good.contains(&value) {
+    if !failing(check, value) {
         return None;
     }
-    if value == "unknown"
-        && os == Os::Windows
-        && matches!(
-            check,
-            "preboot_auth"
-                | "antimalware_active_threats"
-                | "log_oldest_record_days"
-                | "process_audit"
-                | "remote_wipe"
-                | "log_cleared"
-        )
-    {
-        return Some(
-            "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
-        );
-    }
     if value == "unknown" {
-        return Some(
-            "This check could not read the setting. Run the check again; if it stays unknown, tell IT.",
-        );
+        return unknown_text(check, os);
     }
     match (check, os) {
         ("remote_wipe", Os::Macos) => {
@@ -155,9 +283,6 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ),
         ("screen_lock", Os::Macos) => Some(
             "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
-        ),
-        ("screen_lock", Os::Windows) => Some(
-            "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",
         ),
         ("screen_lock", Os::Linux) => Some(
             "Shorten the automatic screen lock: Settings > Privacy > Screen Lock (GNOME) or System Settings > Screen Locking (KDE). Ask IT for the longest time it allows.",
@@ -476,5 +601,164 @@ mod tests {
         // Without a requirement the text names no steps.
         let text = hint(None);
         assert!(!text.contains("net accounts") && !text.contains("Local Security Policy"));
+    }
+
+    fn max(max: i32) -> Accepted {
+        Accepted::Max(open_pact_core::Maximum { max })
+    }
+
+    fn windows_fix(required: Option<&Accepted>, value: &str, causes: &[Cause]) -> Option<Fix> {
+        fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            value,
+            Os::Windows,
+            required,
+            causes,
+        )
+    }
+
+    #[test]
+    fn a_windows_screen_saver_cause_names_the_page_the_check_reads_and_the_limit() {
+        let required = max(5);
+        let fix = windows_fix(Some(&required), "none", &[Cause::SaverNone]).unwrap();
+        assert_eq!(fix.pane, Some(Pane::WindowsScreenSaver));
+        assert_eq!(fix.command, None);
+        assert!(
+            fix.steps
+                .contains("Settings > Personalization > Lock screen > Screen saver"),
+            "{}",
+            fix.steps
+        );
+        assert!(fix.steps.contains("Wait to 5 min or less"), "{}", fix.steps);
+        // The old text sent the owner to a page that the check does not read.
+        assert!(!fix.steps.contains("If you've been away"), "{}", fix.steps);
+        // The text of the value, without a cause, is the same page.
+        let plain = windows_fix(Some(&required), "none", &[]).unwrap();
+        assert_eq!(plain.pane, None);
+        assert!(
+            !plain.steps.contains("If you've been away"),
+            "{}",
+            plain.steps
+        );
+    }
+
+    #[test]
+    fn a_windows_policy_cause_gives_the_command_in_seconds() {
+        let required = max(5);
+        let fix = windows_fix(
+            Some(&required),
+            "gt_15min",
+            &[Cause::LockPolicy { secs: 1200 }],
+        )
+        .unwrap();
+        assert_eq!(fix.pane, None);
+        assert_eq!(
+            fix.command.as_deref(),
+            Some(
+                r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d 300 /f"#
+            )
+        );
+        assert!(fix.steps.contains("5 min or less"), "{}", fix.steps);
+        // Without a limit there is no number to put in a command.
+        let none = windows_fix(None, "gt_15min", &[Cause::LockPolicy { secs: 1200 }]).unwrap();
+        assert_eq!(none.command, None);
+    }
+
+    #[test]
+    fn the_limit_of_version_one_is_its_largest_accepted_bucket() {
+        let values = Accepted::Values(open_pact_core::AcceptedValues(
+            ["le_5min".to_owned(), "le_15min".to_owned()].into(),
+        ));
+        assert_eq!(lock_limit_minutes(Some(&values)), Some(15));
+        assert_eq!(lock_limit_minutes(Some(&max(0))), None);
+        assert_eq!(lock_limit_minutes(None), None);
+    }
+
+    #[test]
+    fn a_cause_of_another_check_or_system_changes_nothing() {
+        let required = max(5);
+        for os in [Os::Macos, Os::Linux] {
+            let with = fix_for_rule(
+                "builtin:screen_lock@2",
+                "screen_lock",
+                "none",
+                os,
+                Some(&required),
+                &[Cause::SaverNone],
+            );
+            let without = fix_for_rule(
+                "builtin:screen_lock@2",
+                "screen_lock",
+                "none",
+                os,
+                Some(&required),
+                &[],
+            );
+            assert_eq!(with, without, "{os:?}");
+        }
+        // A passing value has nothing to fix, with or without a cause.
+        assert_eq!(
+            windows_fix(
+                Some(&required),
+                "le_5min",
+                &[Cause::SaverWait { secs: 300 }]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cause_that_is_not_known_falls_back_to_the_text_of_the_value() {
+        let required = max(5);
+        let other = windows_fix(Some(&required), "none", &[Cause::Other]).unwrap();
+        assert_eq!(other, windows_fix(Some(&required), "none", &[]).unwrap());
+    }
+
+    #[test]
+    fn the_unknown_value_of_a_windows_read_that_needs_an_administrator_says_so() {
+        let steps = |check: &str, os: Os| {
+            fix_hint_for_rule_requiring(&format!("builtin:{check}@1"), check, "unknown", os, None)
+                .unwrap()
+        };
+        for check in [
+            "preboot_auth",
+            "log_oldest_record_days",
+            "process_audit",
+            "log_cleared",
+            "os_patch_age_days",
+        ] {
+            assert_eq!(steps(check, Os::Windows), NEEDS_ADMIN_STEPS, "{check}");
+        }
+        // These two read with no administrator right, so the text does not send the owner there.
+        for check in ["antimalware_active_threats", "remote_wipe"] {
+            assert!(
+                !steps(check, Os::Windows).contains("administrator"),
+                "{check}"
+            );
+        }
+        let cause = fix_for_rule(
+            "builtin:disk_encryption@1",
+            "disk_encryption",
+            "unknown",
+            Os::Windows,
+            None,
+            &[Cause::NeedsAdmin],
+        )
+        .unwrap();
+        assert_eq!(cause.steps, NEEDS_ADMIN_STEPS);
+    }
+
+    #[test]
+    fn the_unknown_value_of_a_control_with_one_usual_cause_gets_its_own_steps() {
+        let steps = |check: &str, os: Os| {
+            fix_hint_for_rule_requiring(&format!("builtin:{check}@1"), check, "unknown", os, None)
+                .unwrap()
+        };
+        assert!(steps("antimalware_full_scan_age_days", Os::Windows).contains("full scan"));
+        assert!(steps("os_patch_age_days", Os::Linux).contains("apt upgrade"));
+        // Another control keeps the general text.
+        assert!(steps("firewall", Os::Linux).contains("could not read the setting"));
+        assert!(steps("os_patch_age_days", Os::Macos).contains("could not read the setting"));
     }
 }

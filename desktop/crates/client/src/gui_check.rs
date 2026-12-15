@@ -110,6 +110,8 @@ fn gui_check() {
             "rules".to_owned()
         } else if stem.starts_with("menu-bar") {
             "menu-bar".to_owned()
+        } else if let Some(why) = stem.strip_prefix("why_") {
+            format!("why-{why}")
         } else {
             String::new()
         }
@@ -145,8 +147,15 @@ fn gui_check() {
         None if fix_sample => Lang::En,
         None => Lang::Cs,
     };
+    let why_sample = sample.starts_with("why-");
     let report = if lock_sample {
         runner::samples::report_screen_lock_default_saver()
+    } else if sample == "why-windows" {
+        runner::samples::report_why_windows()
+    } else if sample == "why-policy" {
+        runner::samples::report_why_policy()
+    } else if sample == "why-admin" {
+        runner::samples::report_why_admin()
     } else if fix_sample {
         runner::samples::report_needs_action()
     } else {
@@ -196,6 +205,16 @@ fn gui_check() {
                 if fix_sample {
                     app.manifest = Some(runner::samples::manifest());
                     app.policy_length = Some(4);
+                }
+                if why_sample {
+                    // The app holds the signed rules and the last check of this computer with the
+                    // causes that the check found. Nothing here reads the real system.
+                    app.manifest = Some(runner::samples::manifest_why());
+                    app.last_check = Some(match sample.as_str() {
+                        "why-policy" => runner::samples::why_policy_check(),
+                        "why-admin" => runner::samples::why_admin_check(),
+                        _ => runner::samples::why_windows_check(),
+                    });
                 }
                 if menu_bar_sample {
                     // An app with a menu bar item: the choice goes to a temp file and the agent is a

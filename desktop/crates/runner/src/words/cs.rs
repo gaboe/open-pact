@@ -856,6 +856,11 @@ pub const WORDS: Words = Words {
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
         to_fix: "K opravě",
+        needs_admin: "Potřebuje správce",
+        why_label: "Proč",
+        fix_label: "Co nastavit",
+        copy_command: "Kopírovat příkaz",
+        open_settings: "Otevřít nastavení",
         now_label: "Teď na počítači",
         required_label: "Firma vyžaduje",
         checked_at: |when: &str| format!("zkontrolováno {when}"),
@@ -1742,9 +1747,54 @@ const LIBRARY: &[(&str, &str)] = &[
         "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
         "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Vypnout monitor, je-li počítač nečinný' (na MacBooku: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'). Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na „Požadovat hned“. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
+    // The causes of a failing value, and the steps that the client library builds from them.
     (
-        "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",
-        "Nastavte časový limit zámku: Nastavení > Účty > Možnosti přihlášení > Pokud jste byli pryč, kdy má Windows vyžadovat opětovné přihlášení, a spořič obrazovky, který po obnovení žádá heslo. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "Only a check that runs as an administrator can read this value. This check ran without those rights.",
+        "Tuto hodnotu může přečíst jen kontrola spuštěná jako správce. Tato kontrola běžela bez těchto práv.",
+    ),
+    (
+        "A policy locks this computer after {}. The screen saver does not count.",
+        "Počítač se podle zásady zamyká po {}. Spořič obrazovky se nepočítá.",
+    ),
+    (
+        "The screen saver is (None).",
+        "Není vybraný žádný spořič obrazovky.",
+    ),
+    (
+        "The screen saver is turned off.",
+        "Spořič obrazovky je vypnutý.",
+    ),
+    (
+        "The screen saver does not ask for a password. 'On resume, display logon screen' is off.",
+        "Spořič obrazovky po skončení nežádá heslo. Volba, která po obnovení zobrazí přihlašovací obrazovku, je vypnutá.",
+    ),
+    (
+        "The screen saver never starts. Its wait is 0.",
+        "Spořič obrazovky se nikdy nespustí. Jeho čekání je 0.",
+    ),
+    (
+        "The screen saver starts after {}.",
+        "Spořič obrazovky se spustí po {}.",
+    ),
+    (
+        "The screen saver program is missing, so no screen saver starts.",
+        "Soubor spořiče obrazovky chybí, takže se žádný spořič nespustí.",
+    ),
+    (
+        "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {} min or less. Turn on 'On resume, display logon screen'. Select OK.",
+        "Otevřete nastavení spořiče obrazovky (tlačítko Otevřít nastavení, nebo Nastavení > Přizpůsobení > Zamykací obrazovka > Spořič obrazovky). Vyberte libovolný spořič. Nastavte čekání na {} min nebo méně. Zapněte volbu, která po obnovení zobrazí přihlašovací obrazovku. Potvrďte tlačítkem OK.",
+    ),
+    (
+        "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to the longest time that IT allows, or less. Turn on 'On resume, display logon screen'. Select OK.",
+        "Otevřete nastavení spořiče obrazovky (tlačítko Otevřít nastavení, nebo Nastavení > Přizpůsobení > Zamykací obrazovka > Spořič obrazovky). Vyberte libovolný spořič. Nastavte čekání na nejdelší dobu, kterou IT povoluje, nebo méně. Zapněte volbu, která po obnovení zobrazí přihlašovací obrazovku. Potvrďte tlačítkem OK.",
+    ),
+    (
+        "A policy locks this computer, so the screen saver does not count. Ask IT to set the policy to {} min or less, or set it as an administrator with the command below.",
+        "Počítač zamyká zásada, takže spořič obrazovky se nepočítá. Požádejte IT, aby zásadu nastavilo na {} min nebo méně, nebo ji nastavte jako správce příkazem níže.",
+    ),
+    (
+        "A policy locks this computer, so the screen saver does not count. Ask IT to shorten the time that the policy allows.",
+        "Počítač zamyká zásada, takže spořič obrazovky se nepočítá. Požádejte IT, aby zkrátilo dobu, kterou zásada povoluje.",
     ),
     (
         "Shorten the automatic screen lock: Settings > Privacy > Screen Lock (GNOME) or System Settings > Screen Locking (KDE). Ask IT for the longest time it allows.",

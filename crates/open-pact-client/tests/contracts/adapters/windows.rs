@@ -4,6 +4,8 @@ use std::cell::RefCell;
 
 thread_local! {
     static CURRENT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    /// A batch that a test sets for the checks that run on this thread, in place of a contract case.
+    static FIXED: std::cell::Cell<Option<&'static Batch>> = const { std::cell::Cell::new(None) };
 }
 static FIXTURES: OnceLock<BTreeMap<(String, String), Batch>> = OnceLock::new();
 
@@ -46,7 +48,24 @@ fn fixture(id: &str, case: &Case) -> Batch {
     }
 }
 
+/// Runs `check` with the values of `text` (one `key<TAB>value` per line) as the batch of this thread.
+/// The batch lives to the end of the process, which a test may afford.
+pub(crate) fn with_values<R>(text: &str, check: impl FnOnce() -> R) -> R {
+    let batch: &'static Batch = Box::leak(Box::new(Batch {
+        values: parse_values(text),
+        diagnostics: "fictional test batch".into(),
+        completed: true,
+    }));
+    FIXED.with(|fixed| fixed.set(Some(batch)));
+    let result = check();
+    FIXED.with(|fixed| fixed.set(None));
+    result
+}
+
 pub(super) fn batch() -> Option<&'static Batch> {
+    if let Some(batch) = FIXED.with(std::cell::Cell::get) {
+        return Some(batch);
+    }
     let key = CURRENT.with(|current| current.borrow().clone())?;
     FIXTURES
         .get_or_init(|| {

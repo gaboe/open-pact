@@ -1044,6 +1044,9 @@ struct AppView {
     terminal: bool,
     /// What the Copy button of the Terminal strip says after a click.
     copy_note: CopyNote,
+    /// The note of the Copy command button of an item card, and the card whose button it is.
+    command_note: CopyNote,
+    command_copied: Option<usize>,
     all_controls: bool,
     /// Whether the rules that only other systems ask for are open in the all-results list.
     other_systems_open: bool,
@@ -1257,6 +1260,8 @@ impl AppView {
             error: None,
             terminal: false,
             copy_note: CopyNote::default(),
+            command_note: CopyNote::default(),
+            command_copied: None,
             all_controls: false,
             other_systems_open: false,
             last_check: None,
@@ -2744,18 +2749,16 @@ impl AppView {
 
     /// The local results that the status screen judges its items by.
     fn device<'a>(&'a self, status: &'a Report) -> Device<'a> {
+        let shown = status_view::shown_check(status, self.last_check.as_ref(), None);
         Device {
+            job: shown.job_results.then_some(&status.schedule),
             lock: self.lock.value.as_ref(),
             fresh_length: self.policy_length,
             read_now: self.policy_read_now,
             // The held manifest tells the rule version for the lock line, even when the gateway
             // cannot confirm it; it judges nothing.
             held: self.manifest.as_ref(),
-            ..Device::of(
-                status,
-                status_view::shown_check(status, self.last_check.as_ref(), None).local,
-                self.manifest.as_ref(),
-            )
+            ..Device::of(status, shown.local, self.manifest.as_ref())
         }
     }
 

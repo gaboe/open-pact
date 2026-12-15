@@ -116,6 +116,7 @@ fn base() -> Report {
             last_job_note: None,
             last_job_log_line: None,
             last_job_log_note: None,
+            system_job_causes: Default::default(),
         },
         log: "not verified by status".into(),
         issues: vec![
@@ -502,8 +503,130 @@ pub fn current_state_check() -> ClaimReport {
             id: "password_min_length".into(),
             value: ControlValue::Integer(12),
             ok: Some(true),
+            causes: Vec::new(),
         }],
     }
+}
+
+/// The manifest of the pictures of the cards that say why a control fails: the screen lock in whole
+/// minutes (at most 5) and the process auditing that Windows asks for.
+pub fn manifest_why() -> open_pact_core::Manifest {
+    let lock = manifest_control(
+        "screen_lock",
+        "{ integer = { min = 0, max = 1440 }, values = [\"none\"] }",
+        "{ max = 5 }",
+    )
+    .replace("screen_lock@1", "screen_lock@2");
+    let audit = manifest_control("process_audit", r#"["on", "off", "unknown"]"#, r#""on""#);
+    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}")).as_bytes())
+        .expect("a fictional manifest")
+}
+
+/// A Windows device that the company refused at 10:00 for one control: `id` has `value` and the
+/// manifest of `manifest_why` and the gateway agree. `check` is the later check of the app.
+fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
+    let mut report = online();
+    report.limitations = Vec::new();
+    let hash = manifest_why().hash().clone();
+    report.manifest = Some(ManifestEvidence {
+        signed: hash.clone(),
+        enforced: Some(hash),
+        agreement: "yes; gateway checked now".into(),
+        consent_deadline: None,
+    });
+    report.last_claim = Some(ClaimEvidence {
+        sent_at: Some("2026-11-16T10:00:00Z".into()),
+        response_at: "2026-11-16T10:00:00Z".into(),
+        response: "denied".into(),
+        warnings: Vec::new(),
+        reasons: vec![finding.into()],
+        manifest: None,
+        os: Some(Os::Windows),
+        results: BTreeMap::from([(id.into(), value)]),
+    });
+    report.issues = vec![issue(
+        Urgency::Action,
+        &format!("Gateway at 2026-11-16T10:00:00Z: {finding}"),
+        fix,
+        Some("open-pact-client check"),
+        "The gateway denied that claim at the recorded time.",
+    )];
+    report
+}
+
+/// The check of the app, later than the claim, that measured one control with its causes.
+fn why_check(id: &str, value: ControlValue, causes: Vec<open_pact_client::Cause>) -> ClaimReport {
+    ClaimReport {
+        sent_at: "2026-11-16T14:30:00Z".into(),
+        accepted: true,
+        warnings: Vec::new(),
+        reasons: Vec::new(),
+        controls: vec![ControlReport {
+            id: id.into(),
+            value,
+            ok: Some(false),
+            causes,
+        }],
+    }
+}
+
+/// A Windows screen lock that fails because no screen saver is chosen, the default of a new
+/// computer: the card says why, names the page that the check reads, and opens it.
+pub fn report_why_windows() -> Report {
+    why_report(
+        "screen_lock = none, max 5 required",
+        "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
+        "screen_lock",
+        ControlValue::from("none"),
+    )
+}
+
+/// The check of `report_why_windows`: no screen saver is chosen.
+pub fn why_windows_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::from("none"),
+        vec![open_pact_client::Cause::SaverNone],
+    )
+}
+
+/// A Windows screen lock that fails because a policy locks the computer late: the card gives the
+/// command for an administrator terminal.
+pub fn report_why_policy() -> Report {
+    why_report(
+        "screen_lock = 20, max 5 required",
+        "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver.",
+        "screen_lock",
+        ControlValue::Integer(20),
+    )
+}
+
+/// The check of `report_why_policy`: a policy decides.
+pub fn why_policy_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::Integer(20),
+        vec![open_pact_client::Cause::LockPolicy { secs: 1200 }],
+    )
+}
+
+/// A Windows process auditing that is unknown because the app ran without the administrator right.
+pub fn report_why_admin() -> Report {
+    why_report(
+        "process_audit = unknown, on required",
+        open_pact_client::NEEDS_ADMIN_STEPS,
+        "process_audit",
+        ControlValue::from("unknown"),
+    )
+}
+
+/// The check of `report_why_admin`: the read needs an administrator.
+pub fn why_admin_check() -> ClaimReport {
+    why_check(
+        "process_audit",
+        ControlValue::from("unknown"),
+        vec![open_pact_client::Cause::NeedsAdmin],
+    )
 }
 
 /// The text of a fictional manifest that holds `controls` (the `[[control]]` tables, or a
@@ -857,11 +980,13 @@ pub fn denied_check() -> ClaimReport {
                 id: "password_min_length".into(),
                 value: ControlValue::Integer(4),
                 ok: Some(false),
+                causes: Vec::new(),
             },
             ControlReport {
                 id: "antimalware_signature_age_days".into(),
                 value: ControlValue::Integer(6),
                 ok: Some(false),
+                causes: Vec::new(),
             },
         ],
     }
