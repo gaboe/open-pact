@@ -1,0 +1,20 @@
+No known problem. The last claim was accepted.
+Observed: 2026-11-16T10:00:00Z (online).
+
+No recorded item needs a fix. Current checks have not run.
+
+Device: approved (gateway refreshed now).
+Automatic sending: on. Job: installed and current; OS checked now.
+Signed schedule: on the company VPN (127.0.0.1:7443) checks every 5 minutes, sends at once on connect or when a result gets worse or a failing control passes again, and at least every 55 minutes; on any network every 6 hours, and at once when a result gets worse or a failing control passes again..
+VPN: probe failed now; sending continues off the VPN.
+Last claim sent: 2026-11-16T09:50:00Z.
+Last claim response: 2026-11-16T09:50:00Z, accepted.
+Last answered scheduled claim: 2026-11-16T09:50:00Z.
+Manifest agreement: yes; gateway checked now.
+Signed: sha256:<signed>
+Enforced: sha256:<signed>
+
+Log: checkpoint verified now; own-entry proofs not requested.
+Current checks: unknown; status does not run checks or send a claim.
+Note: An accepted saved response does not prove a verified certificate install.
+Exit: 0

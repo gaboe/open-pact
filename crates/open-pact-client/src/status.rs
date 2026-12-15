@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use open_pact_core::{DeviceStatus, Manifest, ManifestHash, verify_claim};
+use open_pact_core::{DeviceStatus, Manifest, ManifestHash, Place, verify_claim};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -640,13 +640,22 @@ async fn collect_with_pending(
                         }
                     }
                     if let Some(vpn) = live.vpn {
+                        // A part for any network also sends off the VPN, so a failed probe
+                        // pauses nothing there.
+                        let sends_elsewhere = manifest
+                            .body()
+                            .schedule
+                            .as_ref()
+                            .is_some_and(|schedule| schedule.may_send(Place::Elsewhere));
                         report.schedule.vpn = if vpn {
                             "probe answered now"
+                        } else if sends_elsewhere && config.auto_send {
+                            "probe failed now; sending continues off the VPN"
                         } else {
                             "probe failed now; automatic sending pauses"
                         }
                         .into();
-                        if !vpn && config.auto_send {
+                        if !vpn && config.auto_send && !sends_elsewhere {
                             report.issue(
                                 Urgency::Action,
                                 "The signed VPN probe failed.",

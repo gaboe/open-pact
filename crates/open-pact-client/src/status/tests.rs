@@ -19,6 +19,7 @@ const STATES: &[&str] = &[
     "revoked",
     "accept_pending",
     "off_vpn",
+    "off_vpn_always",
     "log_alarm",
     "auto_off",
     "auto_on",
@@ -43,11 +44,8 @@ struct Fixture {
     now: time::OffsetDateTime,
 }
 
-fn fixture_manifest(witness: &Witness, vpn: Option<&str>) -> String {
+fn fixture_manifest(witness: &Witness, schedule: &str) -> String {
     let header = &DEMO_MANIFEST[..DEMO_MANIFEST.find("[[control]]").unwrap()];
-    let policy = vpn
-        .map(|probe| format!("mode = \"vpn\"\nvpn_probe = \"{probe}\""))
-        .unwrap_or_else(|| "mode = \"always\"".into());
     format!(
         r#"{header}
 [[control]]
@@ -63,9 +61,7 @@ witnesses = [{{ name = "witness.example.org/test", key = "{}" }}]
 witness_quorum = 1
 checkpoint_max_age = "1h"
 
-[schedule]
-{policy}
-interval = "55m"
+{schedule}
 "#,
         witness.key.vkey()
     )
@@ -85,7 +81,16 @@ impl Fixture {
         let closed = tokio::net::TcpSocket::new_v4().unwrap();
         closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let probe = closed.local_addr().unwrap().to_string();
-        let toml = fixture_manifest(&witness, (state == "off_vpn").then_some(probe.as_str()));
+        let schedule = match state {
+            "off_vpn" => {
+                format!("[schedule]\nmode = \"vpn\"\nvpn_probe = \"{probe}\"\ninterval = \"55m\"")
+            }
+            "off_vpn_always" => format!(
+                "[schedule.vpn]\nprobes = [{{ address = \"{probe}\" }}]\ninterval = \"55m\"\n\n[schedule.always]\ninterval = \"6h\""
+            ),
+            _ => "[schedule]\nmode = \"always\"\ninterval = \"55m\"".into(),
+        };
+        let toml = fixture_manifest(&witness, &schedule);
         let manifest = Manifest::parse(toml.as_bytes()).unwrap();
         let enforced_toml = if state.starts_with("accept_pending") {
             toml.replace("company.example", "new-policy.example")
@@ -294,7 +299,7 @@ impl Fixture {
                 } else {
                     None
                 };
-                home.write("report-state.json", &serde_json::to_vec(&json!({"vpn_up":state != "off_vpn", "last_success":time.unix_timestamp(), "last_note":note})).unwrap()).unwrap();
+                home.write("report-state.json", &serde_json::to_vec(&json!({"vpn_up":!matches!(state, "off_vpn" | "off_vpn_always"), "last_success":time.unix_timestamp(), "last_note":note})).unwrap()).unwrap();
                 if state == "log_alarm" {
                     home.write("schedule.log", b"2026-11-16T09:50:00Z TRANSPARENCY LOG ALARM: the saved checkpoint did not verify\n").unwrap();
                 }
@@ -391,6 +396,7 @@ snapshots!(
     revoked,
     accept_pending,
     off_vpn,
+    off_vpn_always,
     log_alarm,
     auto_off,
     auto_on,
@@ -402,6 +408,32 @@ snapshots!(
     damaged_log,
     stale_claim
 );
+
+#[tokio::test]
+async fn a_failed_vpn_probe_raises_an_issue_only_when_nothing_sends_elsewhere() {
+    let vpn_only = Fixture::new("off_vpn").await.report(true).await;
+    assert!(
+        vpn_only
+            .issues
+            .iter()
+            .any(|issue| issue.message == "The signed VPN probe failed."),
+        "{:?}",
+        vpn_only.issues
+    );
+    let both = Fixture::new("off_vpn_always").await.report(true).await;
+    assert!(
+        !both
+            .issues
+            .iter()
+            .any(|issue| issue.message == "The signed VPN probe failed."),
+        "{:?}",
+        both.issues
+    );
+    assert_eq!(
+        both.schedule.vpn,
+        "probe failed now; sending continues off the VPN"
+    );
+}
 
 #[tokio::test]
 async fn local_snapshot_points_to_the_online_command() {
