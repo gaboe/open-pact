@@ -260,11 +260,16 @@ pub fn pane_launch_in(
         ),
         Pane::WindowsRecovery => (explorer(), words(&["ms-settings:recovery"])),
         Pane::WindowsOtherUsers => (explorer(), words(&["ms-settings:otherusers"])),
+        // The Linux program has a fixed full path, so `system_folder` does not apply to it.
+        Pane::KdeScreenLocking => (
+            PathBuf::from("/usr/bin/systemsettings"),
+            words(&["kcm_screenlocker"]),
+        ),
     }
 }
 
 /// `pane_launch_in` with the system folder that Windows names. `None` when this system has no
-/// such page.
+/// such page (a Windows page off Windows, a Linux page off Linux).
 #[cfg(feature = "client")]
 pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, Vec<OsString>)> {
     use open_pact_client::Pane;
@@ -284,6 +289,7 @@ pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, Vec<OsStrin
         | Pane::MacSoftwareUpdate
         | Pane::MacUsers
         | Pane::MacLockScreen => cfg!(target_os = "macos"),
+        Pane::KdeScreenLocking => cfg!(target_os = "linux"),
     };
     on_this_system.then(|| pane_launch_in(pane, &open_pact_client::machine::system_folder()))
 }
@@ -1025,6 +1031,7 @@ mod pane_tests {
             Pane::MacSoftwareUpdate => 12,
             Pane::MacUsers => 13,
             Pane::MacLockScreen => 14,
+            Pane::KdeScreenLocking => 15,
         }
     }
 
@@ -1035,6 +1042,8 @@ mod pane_tests {
         Pane::MacUsers,
         Pane::MacLockScreen,
     ];
+
+    const LINUX_PANES: [Pane; 1] = [Pane::KdeScreenLocking];
 
     const PANES: [Pane; 10] = [
         Pane::WindowsScreenSaver,
@@ -1051,10 +1060,16 @@ mod pane_tests {
 
     #[test]
     fn every_page_is_listed_once() {
-        let places: Vec<usize> = PANES.iter().chain(&MAC_PANES).copied().map(place).collect();
+        let places: Vec<usize> = PANES
+            .iter()
+            .chain(&MAC_PANES)
+            .chain(&LINUX_PANES)
+            .copied()
+            .map(place)
+            .collect();
         assert_eq!(
             places,
-            (0..PANES.len() + MAC_PANES.len()).collect::<Vec<_>>()
+            (0..PANES.len() + MAC_PANES.len() + LINUX_PANES.len()).collect::<Vec<_>>()
         );
     }
 
@@ -1135,6 +1150,26 @@ mod pane_tests {
         for pane in PANES {
             assert_eq!(pane_launch(pane).is_some(), cfg!(windows), "{pane:?}");
         }
+    }
+
+    #[test]
+    fn a_page_of_linux_opens_only_on_linux() {
+        for pane in LINUX_PANES {
+            assert_eq!(
+                pane_launch(pane).is_some(),
+                cfg!(target_os = "linux"),
+                "{pane:?}"
+            );
+        }
+    }
+
+    /// The KDE pane starts a full path.
+    #[test]
+    fn the_linux_pane_opens_its_page_by_full_path() {
+        let folder = Path::new("/nowhere");
+        let (program, args) = pane_launch_in(Pane::KdeScreenLocking, folder);
+        assert_eq!(program, Path::new("/usr/bin/systemsettings"));
+        assert_eq!(args, ["kcm_screenlocker"]);
     }
 }
 

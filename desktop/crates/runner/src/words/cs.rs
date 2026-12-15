@@ -1707,10 +1707,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Tento systém nemá vestavěné vzdálené vymazání, které by aplikace mohla zkontrolovat. Informujte IT.",
     ),
     (
-        "Enable automatic security updates in the operating system update settings.",
-        "Zapněte automatické bezpečnostní aktualizace v nastavení aktualizací operačního systému.",
-    ),
-    (
         "Enable real-time or on-access protection in the operating system antivirus settings.",
         "Zapněte ochranu v reálném čase nebo při přístupu v nastavení antiviru operačního systému.",
     ),
@@ -1723,8 +1719,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte FileVault: Nastavení systému > Soukromí a zabezpečení > FileVault.",
     ),
     (
-        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
-        "Požádejte IT o zašifrování disku.",
+        "Ask IT, or follow your distribution's documentation for LUKS disk encryption and the unlock at boot.",
+        "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k šifrování disku pomocí LUKS a odemykání při startu.",
     ),
     (
         "Turn on the firewall: System Settings > Network > Firewall.",
@@ -1759,6 +1755,186 @@ const LIBRARY: &[(&str, &str)] = &[
         "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Vypnout monitor, je-li počítač nečinný' (na MacBooku: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'). Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na „Požadovat hned“. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     // The causes of a failing value, and the steps that the client library builds from them.
+    (
+        "The automatic screen lock is turned off in {}.",
+        "Automatické zamykání obrazovky je v prostředí {} vypnuté.",
+    ),
+    (
+        "The screen locks {} after the last input.",
+        "Obrazovka se zamkne po {} bez vstupu.",
+    ),
+    (
+        "The client does not read the screen lock of {}. It reads GNOME and KDE only.",
+        "Klient neumí přečíst zámek obrazovky v prostředí {}. Čte pouze GNOME a KDE.",
+    ),
+    (
+        "These devices hold data and have no encryption layer: {}.",
+        "Tato zařízení drží data bez šifrovací vrstvy: {}.",
+    ),
+    (
+        "Neither firewalld nor ufw reports a state.",
+        "Ani firewalld, ani ufw nehlásí stav.",
+    ),
+    (
+        "Secure Boot is turned off in the firmware.",
+        "Secure Boot je ve firmwaru vypnutý.",
+    ),
+    (
+        "The ClamAV service is not running.",
+        "Služba ClamAV neběží.",
+    ),
+    (
+        "A display manager logs a user in without a password.",
+        "Správce přihlášení přihlašuje uživatele bez hesla.",
+    ),
+    (
+        "{} no longer receives security updates.",
+        "{} už nedostává bezpečnostní aktualizace.",
+    ),
+    (
+        "The client does not check the support end of {}.",
+        "Klient nekontroluje konec podpory pro {}.",
+    ),
+    (
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
+        "Zapněte automatické zamykání obrazovky. GNOME: Nastavení > Soukromí > Zamykání obrazovky, zapněte Automatické zamykání obrazovky a nastavte prodlevu. KDE: Nastavení systému > Zamykání obrazovky, zapněte Zamykat obrazovku automaticky. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "No firewall service reports a state. Install and turn on one. Ubuntu: run 'sudo apt install ufw' and then 'sudo ufw enable'. Fedora: run 'sudo dnf install firewalld' and then 'sudo systemctl enable --now firewalld'.",
+        "Žádná služba firewallu nehlásí stav. Nainstalujte a zapněte jednu. Ubuntu: spusťte 'sudo apt install ufw' a poté 'sudo ufw enable'. Fedora: spusťte 'sudo dnf install firewalld' a poté 'sudo systemctl enable --now firewalld'.",
+    ),
+    (
+        "Ask IT, or follow your distribution's documentation for ClamAV.",
+        "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k ClamAV.",
+    ),
+    (
+        "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
+        "Přejděte na vydání, které ještě dostává bezpečnostní aktualizace. Ubuntu: spusťte 'sudo do-release-upgrade'. Fedora: postupujte podle průvodce upgradem Fedory, nebo se zeptejte IT.",
+    ),
+    (
+        "A device with the root or swap has no LUKS encryption, so no passphrase is asked at boot.",
+        "Zařízení s kořenovým systémem nebo odkládacím prostorem nemá šifrování LUKS, takže se při startu nežádá heslo.",
+    ),
+    (
+        "A key without a PIN (TPM2, FIDO2 or Clevis) unlocks a volume with the root or swap at boot, so no passphrase is asked.",
+        "Svazek s kořenovým systémem nebo odkládacím prostorem se při startu odemyká klíčem bez PIN (TPM2, FIDO2 nebo Clevis), a heslo se proto nežádá.",
+    ),
+    (
+        "The kernel command line names a LUKS device, so the client cannot read how it unlocks.",
+        "Příkazový řádek jádra jmenuje zařízení LUKS, takže klient nemůže přečíst, jak se odemyká.",
+    ),
+    (
+        "The crypttab entry tries an empty passphrase at boot, so the client cannot read how it unlocks.",
+        "Záznam v /etc/crypttab zkouší při startu prázdné heslo, takže klient nemůže přečíst, jak se odemyká.",
+    ),
+    (
+        "The automatic update timer {} is not turned on.",
+        "Časovač automatických aktualizací {} není zapnutý.",
+    ),
+    (
+        "{} downloads updates but does not install them.",
+        "{} stahuje aktualizace, ale neinstaluje je.",
+    ),
+    (
+        "ClamAV has no virus database on this computer.",
+        "ClamAV na tomto počítači nemá virovou databázi.",
+    ),
+    (
+        "The ClamAV virus database is from {}.",
+        "Virová databáze ClamAV je z {}.",
+    ),
+    (
+        "Safe Browsing is turned off in {}, profile {}.",
+        "Bezpečné prohlížení je v {} vypnuté, profil {}.",
+    ),
+    (
+        "The computer has {} apps. The client does not read a browser that is installed that way.",
+        "Počítač má aplikace {}. Klient nečte prohlížeč, který je nainstalovaný tímto způsobem.",
+    ),
+    (
+        "The client finds no browser in the places it reads.",
+        "Klient nenajde prohlížeč na místech, která čte.",
+    ),
+    (
+        "The oldest journal entry that this account can read is from {}.",
+        "Nejstarší záznam deníku, který tento účet může číst, je z {}.",
+    ),
+    (
+        "The screen never goes idle, because Blank Screen is set to Never. The automatic lock never starts.",
+        "Obrazovka nikdy nepřejde do nečinnosti, protože vypnutí obrazovky je nastavené na Nikdy. Automatické zamykání se nikdy nespustí.",
+    ),
+    (
+        "The session names no desktop, so the client cannot tell which screen lock to read. It reads GNOME and KDE only.",
+        "Relace nejmenuje žádné prostředí, takže klient nepozná, který zámek obrazovky číst. Čte pouze GNOME a KDE.",
+    ),
+    (
+        "The package manager lists security updates that are not installed.",
+        "Správce balíčků uvádí bezpečnostní aktualizace, které nejsou nainstalované.",
+    ),
+    (
+        "The last full upgrade in the package history is from {}.",
+        "Poslední úplný upgrade v historii balíčků je z {}.",
+    ),
+    (
+        "Ask IT, or follow your distribution's documentation for security updates.",
+        "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k bezpečnostním aktualizacím.",
+    ),
+    (
+        "Ask IT, or follow your distribution's documentation for Safe Browsing in browsers.",
+        "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k bezpečnému prohlížení v prohlížečích.",
+    ),
+    (
+        "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.",
+        "Uchovávejte deník déle: zvyšte SystemMaxUse v /etc/systemd/journald.conf a poté spusťte 'sudo systemctl restart systemd-journald'. Zeptejte se IT, jakou nejdelší historii chce.",
+    ),
+    (
+        "Ask IT, or follow your distribution's documentation for reading the whole system journal.",
+        "Zeptejte se IT, nebo se řiďte dokumentací své distribuce ke čtení celého systémového deníku.",
+    ),
+    (
+        "Run the client as root, for example with sudo, so that it can read this value. Ask IT if the check must run as a standard user.",
+        "Spusťte klienta jako root, například přes sudo, aby mohl tuto hodnotu přečíst. Pokud kontrola musí běžet jako běžný uživatel, zeptejte se IT.",
+    ),
+    (
+        "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.",
+        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: kontrola sčítá dvě doby. Nastavte Vypnutí obrazovky v Nastavení > Napájení (ve starších verzích Zhasnutí obrazovky) a Prodlevu automatického zamknutí obrazovky v Nastavení > Soukromí > Zamykání obrazovky na krátké doby. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.",
+        "Obrazovka nikdy nepřejde do nečinnosti, takže se automatické zamykání nikdy nespustí. GNOME: v Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy a v Nastavení > Soukromí > Zamykání obrazovky nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "The automatic screen lock is off, and the screen never goes idle. GNOME: in Settings > Privacy > Screen Lock, turn on Automatic Screen Lock. In Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never. Then set Automatic Screen Lock Delay to a short time. The screen must lock after {} min or less.",
+        "Automatické zamykání obrazovky je vypnuté a obrazovka nikdy nepřejde do nečinnosti. GNOME: v Nastavení > Soukromí > Zamykání obrazovky zapněte Automatické zamykání obrazovky. V Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy. Potom nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "The automatic screen lock is off, and the screen never goes idle. GNOME: in Settings > Privacy > Screen Lock, turn on Automatic Screen Lock. In Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never. Then set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.",
+        "Automatické zamykání obrazovky je vypnuté a obrazovka nikdy nepřejde do nečinnosti. GNOME: v Nastavení > Soukromí > Zamykání obrazovky zapněte Automatické zamykání obrazovky. V Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy. Potom nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. The screen must lock after {} min or less.",
+        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: kontrola sčítá dvě doby. Nastavte Vypnutí obrazovky v Nastavení > Napájení (ve starších verzích Zhasnutí obrazovky) a Prodlevu automatického zamknutí obrazovky v Nastavení > Soukromí > Zamykání obrazovky na krátké doby. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. The screen must lock after {} min or less.",
+        "Obrazovka nikdy nepřejde do nečinnosti, takže se automatické zamykání nikdy nespustí. GNOME: v Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy a v Nastavení > Soukromí > Zamykání obrazovky nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after {} min or less.",
+        "Zapněte automatické zamykání obrazovky. GNOME: Nastavení > Soukromí > Zamykání obrazovky, zapněte Automatické zamykání obrazovky a nastavte prodlevu. KDE: Nastavení systému > Zamykání obrazovky, zapněte Zamykat obrazovku automaticky. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.",
+        "Vypněte automatické přihlašování. GNOME: Nastavení > Uživatelé, odemkněte a nastavte Automatické přihlášení na Vypnuto. KDE: Nastavení systému > Přihlašovací obrazovka (SDDM), a zrušte uživatele pro automatické přihlášení. LightDM: odeberte řádek autologin-user ze souboru /etc/lightdm/lightdm.conf nebo ze souboru v /etc/lightdm/lightdm.conf.d. Pokud je přihlašování spravované, zeptejte se IT.",
+    ),
+    (
+        "This account is an administrator. Ask IT whether it should work with a standard account.",
+        "Tento účet je správce. Zeptejte se IT, zda má s tímto počítačem pracovat přes běžný účet.",
+    ),
+    (
+        "Restart this computer, then run the check again. Some updates need a restart.",
+        "Restartujte tento počítač a potom kontrolu spusťte znovu. Některé aktualizace vyžadují restart.",
+    ),
     (
         "Only a check that runs as an administrator can read this value. This check ran without those rights.",
         "Tuto hodnotu může přečíst jen kontrola spuštěná jako správce. Tato kontrola běžela bez těchto práv.",
@@ -2032,10 +2208,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "A policy locks this computer, so the screen saver does not count. Ask IT to shorten the time that the policy allows.",
         "Počítač zamyká zásada, takže spořič obrazovky se nepočítá. Požádejte IT, aby zkrátilo dobu, kterou zásada povoluje.",
-    ),
-    (
-        "Use a standard account for daily work. Ask IT before you change the type of an account.",
-        "Pro každodenní práci používejte standardní účet. Než změníte typ účtu, zeptejte se IT.",
     ),
     (
         "The Security log keeps {} d of history and the System log {} d. The shorter one counts.",
@@ -2434,10 +2606,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nainstalujte aktualizace: Nastavení > Windows Update.",
     ),
     (
-        "Install updates: run 'sudo apt update && sudo apt upgrade' or 'sudo dnf upgrade'.",
-        "Nainstalujte aktualizace: spusťte 'sudo apt update && sudo apt upgrade' nebo 'sudo dnf upgrade'.",
-    ),
-    (
         "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte.",
     ),
@@ -2498,24 +2666,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte ochranu v reálném čase: Zabezpečení Windows > Ochrana před viry a hrozbami.",
     ),
     (
-        "Install and start an antimalware service such as ClamAV (clamav-daemon).",
-        "Nainstalujte a spusťte službu proti malwaru, například ClamAV (clamav-daemon).",
-    ),
-    (
         "Enable FileVault in System Settings > Privacy & Security > FileVault.",
         "Zapněte FileVault v Nastavení systému > Soukromí a zabezpečení > FileVault.",
     ),
     (
-        "Use a passphrase to unlock the LUKS root volume before boot.",
-        "Nastavte heslo, které odemyká šifrovaný disk (LUKS) před spuštěním systému.",
-    ),
-    (
         "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
         "Nainstalujte aktualizace bezpečnostních dat: Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace.",
-    ),
-    (
-        "Update the ClamAV daily database with freshclam.",
-        "Aktualizujte databázi ClamAV příkazem freshclam.",
     ),
     (
         "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of the last accepted check run in the foreground, such as Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",
@@ -2540,10 +2696,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
         "Někdo vymazal protokol událostí tohoto počítače. Informujte IT.",
-    ),
-    (
-        "Enable fraudulent website warnings or Safe Browsing in every installed browser. Check managed policies too.",
-        "Zapněte varování před podvodnými weby nebo Bezpečné procházení v každém nainstalovaném prohlížeči. Zkontrolujte i spravované zásady.",
     ),
     (
         "Review journald storage limits and access to the system journal.",

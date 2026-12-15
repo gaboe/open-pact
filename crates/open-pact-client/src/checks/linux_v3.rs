@@ -7,14 +7,18 @@ use time::OffsetDateTime;
 
 use super::common::bounded_age;
 use super::exec::run_status;
+use super::{Cause, Reading};
 
-pub fn os_auto_updates() -> ControlValue {
-    let units = [
-        "apt-daily-upgrade.timer",
-        "dnf-automatic.timer",
-        "dnf-automatic-install.timer",
-        "dnf5-automatic.timer",
-    ];
+/// The four units that install updates automatically, in the order the checks read them.
+const UPDATE_UNITS: [&str; 4] = [
+    "apt-daily-upgrade.timer",
+    "dnf-automatic.timer",
+    "dnf-automatic-install.timer",
+    "dnf5-automatic.timer",
+];
+
+pub fn os_auto_updates_reading() -> Reading {
+    let units = UPDATE_UNITS;
     let states: Vec<_> = units
         .iter()
         .map(|unit| {
@@ -50,7 +54,7 @@ fn parse_update_sources(
     states: &[Option<String>],
     apt_config: Option<&str>,
     dnf_config: Option<&str>,
-) -> ControlValue {
+) -> Reading {
     let installation = [
         apt_config.map(parse_apt_auto),
         dnf_config.map(parse_dnf_auto),
@@ -70,7 +74,7 @@ fn parse_update_sources(
             })
         })
         .collect();
-    parse_update_units(&effective)
+    parse_update_units(&UPDATE_UNITS, &effective)
 }
 fn dnf5_auto() -> Option<ControlValue> {
     let mut config = String::new();
@@ -148,9 +152,11 @@ fn parse_dnf_auto(text: &str) -> ControlValue {
     }
     .into()
 }
-fn parse_update_units(states: &[Option<String>]) -> ControlValue {
+/// `units` names the states in order. The causes name each unit that holds the value off.
+fn parse_update_units(units: &[&str], states: &[Option<String>]) -> Reading {
     let mut unknown = false;
-    for state in states {
+    let mut causes = Vec::new();
+    for (unit, state) in units.iter().zip(states) {
         let Some(state) = state else {
             unknown = true;
             continue;
@@ -166,17 +172,41 @@ fn parse_update_units(states: &[Option<String>]) -> ControlValue {
         }
         match (fields.get("UnitFileState"), fields.get("ActiveState")) {
             (Some(&"enabled"), Some(&"active")) => match fields.get("InstallUpdates") {
-                Some(&"on") => return "on".into(),
-                Some(&"off") => (),
+                Some(&"on") => return Reading::from(ControlValue::from("on")),
+                Some(&"off") => causes.push(Cause::UpdatesDownloadOnly {
+                    unit: (*unit).to_owned(),
+                }),
                 _ => unknown = true,
             },
-            (Some(&"disabled" | &"masked"), _) | (_, Some(&"inactive" | &"failed")) => (),
+            (Some(&"disabled" | &"masked"), _) | (_, Some(&"inactive" | &"failed")) => {
+                causes.push(Cause::UpdateTimerOff {
+                    unit: (*unit).to_owned(),
+                });
+            }
             _ => unknown = true,
         }
     }
-    if unknown { "unknown" } else { "off" }.into()
+    // A unit that was read and holds the value off stays named when another read failed.
+    Reading {
+        value: ControlValue::from(if unknown { "unknown" } else { "off" }),
+        causes,
+    }
 }
-pub fn work_account() -> ControlValue {
+pub fn work_account_reading() -> Reading {
+    account_reading(work_account_value())
+}
+
+/// `admin` names the one cause of the value.
+fn account_reading(value: ControlValue) -> Reading {
+    let causes = if value == "admin" {
+        vec![Cause::AdminAccount]
+    } else {
+        Vec::new()
+    };
+    Reading { value, causes }
+}
+
+fn work_account_value() -> ControlValue {
     let Ok(output) = super::exec::capture(
         "getent",
         &["group", "sudo", "wheel", "root"],
@@ -210,20 +240,47 @@ fn parse_admin_gids(text: &str) -> Option<Vec<u32>> {
         .collect()
 }
 
-pub fn uptime_days() -> ControlValue {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .map_or_else(|| "unknown".into(), |s| parse_uptime(&s))
+pub fn uptime_days_reading() -> Reading {
+    std::fs::read_to_string("/proc/uptime").ok().map_or_else(
+        || Reading::from(ControlValue::from("unknown")),
+        |s| parse_uptime_reading(&s, OffsetDateTime::now_utc()),
+    )
 }
-fn parse_uptime(text: &str) -> ControlValue {
-    text.split_whitespace()
+
+/// The whole days since the boot, and the date of the boot as its cause.
+fn parse_uptime_reading(text: &str, now: OffsetDateTime) -> Reading {
+    let seconds = text
+        .split_whitespace()
         .next()
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|n| n.is_finite() && *n >= 0.0 && *n / 86400.0 <= f64::from(i32::MAX))
-        .map_or_else(
-            || "unknown".into(),
-            |n| ((n / 86400.0).floor() as i32).into(),
-        )
+        .filter(|n| n.is_finite() && *n >= 0.0 && *n / 86400.0 <= f64::from(i32::MAX));
+    let Some(seconds) = seconds else {
+        return Reading::from(ControlValue::from("unknown"));
+    };
+    let value: ControlValue = ((seconds / 86400.0).floor() as i32).into();
+    let boot = now.checked_sub(time::Duration::seconds_f64(seconds));
+    Reading {
+        value,
+        causes: boot
+            .map(|boot| Cause::BootedAt { date: ymd(boot) })
+            .into_iter()
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+fn parse_uptime(text: &str) -> ControlValue {
+    parse_uptime_reading(text, OffsetDateTime::now_utc()).value
+}
+
+/// The calendar date of `date`, as YYYY-MM-DD.
+fn ymd(date: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
 }
 
 const PWQUALITY_CONF: &str = "/etc/security/pwquality.conf";
@@ -288,7 +345,26 @@ fn parse_pwquality_minlen(texts: &[String]) -> ControlValue {
     }
 }
 
-pub fn antimalware_signature_age_days() -> ControlValue {
+pub fn antimalware_signature_age_days_reading() -> Reading {
+    signature_reading(signature_last_date(), OffsetDateTime::now_utc())
+}
+
+/// `found` is the newest database date, `Ok(None)` when no database is installed.
+fn signature_reading(found: Result<Option<OffsetDateTime>, ()>, now: OffsetDateTime) -> Reading {
+    match found {
+        Err(()) => Reading::from(ControlValue::from("unknown")),
+        Ok(None) => Reading {
+            value: ControlValue::from("unknown"),
+            causes: vec![Cause::ClamavNoDatabase],
+        },
+        Ok(Some(last)) => Reading {
+            value: super::buckets::elapsed_age_days(last, now, 3650),
+            causes: vec![Cause::ClamavDatabaseFrom { date: ymd(last) }],
+        },
+    }
+}
+
+fn signature_last_date() -> Result<Option<OffsetDateTime>, ()> {
     for root in ["/var/lib/clamav", "/usr/local/share/clamav"] {
         let mut dates = vec![];
         for extension in ["cld", "cvd"] {
@@ -296,22 +372,22 @@ pub fn antimalware_signature_age_days() -> ControlValue {
             let mut file = match File::open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return "unknown".into(),
+                Err(_) => return Err(()),
             };
             let mut header = [0; 512];
             if file.read_exact(&mut header).is_err() {
-                return "unknown".into();
+                return Err(());
             }
             let Some(date) = parse_cvd_header(&header) else {
-                return "unknown".into();
+                return Err(());
             };
             dates.push(date);
         }
         if let Some(last) = dates.into_iter().max() {
-            return super::buckets::elapsed_age_days(last, OffsetDateTime::now_utc(), 3650);
+            return Ok(Some(last));
         }
     }
-    "unknown".into()
+    Ok(None)
 }
 
 fn parse_cvd_header(bytes: &[u8]) -> Option<OffsetDateTime> {
@@ -323,7 +399,7 @@ fn parse_cvd_header(bytes: &[u8]) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(fields[8].trim().parse().ok()?).ok()
 }
 
-pub fn log_oldest_record_days() -> ControlValue {
+pub fn log_oldest_record_days_reading() -> Reading {
     let Some(output) = run_status(
         "journalctl",
         &[
@@ -333,28 +409,58 @@ pub fn log_oldest_record_days() -> ControlValue {
             "--output-fields=__REALTIME_TIMESTAMP",
             "--lines=+1",
         ],
-    )
-    .filter(|r| r.success) else {
-        return "unknown".into();
+    ) else {
+        return Reading::from(ControlValue::from("unknown"));
     };
-    parse_journal_age(&output.text, OffsetDateTime::now_utc())
+    if !output.success {
+        // A run that failed gives no value. A refusal of the whole journal still tells why.
+        return Reading {
+            value: ControlValue::from("unknown"),
+            causes: journal_access_causes(&output.text),
+        };
+    }
+    parse_journal_reading(&output.text, OffsetDateTime::now_utc())
 }
 
-fn parse_journal_age(text: &str, now: OffsetDateTime) -> ControlValue {
+/// `NeedsAdmin` when the text of journalctl says that the account may read none or part of the
+/// system journal.
+fn journal_access_causes(text: &str) -> Vec<Cause> {
+    if text.contains("not seeing messages") || text.contains("insufficient permissions") {
+        vec![Cause::NeedsAdmin]
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_journal_reading(text: &str, now: OffsetDateTime) -> Reading {
     // Do not suppress journalctl warnings: a permission warning means partial visibility.
+    let mut causes = journal_access_causes(text);
+    let unknown = |causes: Vec<Cause>| Reading {
+        value: ControlValue::from("unknown"),
+        causes,
+    };
     let Some(micros) = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| v["__REALTIME_TIMESTAMP"].as_str()?.parse::<i64>().ok())
     else {
-        return "unknown".into();
+        return unknown(causes);
     };
     let Some(oldest) = open_pact_core::timestamp::from_unix_micros(micros) else {
-        return "unknown".into();
+        return unknown(causes);
     };
     if oldest > now {
-        return "unknown".into();
+        return unknown(causes);
     }
-    bounded_age((now - oldest).whole_days(), i32::MAX)
+    causes.push(Cause::JournalOldest { date: ymd(oldest) });
+    Reading {
+        value: bounded_age((now - oldest).whole_days(), i32::MAX),
+        causes,
+    }
+}
+
+#[cfg(test)]
+fn parse_journal_age(text: &str, now: OffsetDateTime) -> ControlValue {
+    parse_journal_reading(text, now).value
 }
 
 pub(super) fn event_markers() -> super::EventMarkerReads {
@@ -490,9 +596,12 @@ mod v31_tests {
             ("LoadState=not-found", "off"),
             ("Permission denied", "unknown"),
         ] {
-            assert_eq!(parse_update_units(&[Some(state.into())]), expected);
+            assert_eq!(
+                parse_update_units(&UPDATE_UNITS, &[Some(state.into())]).value,
+                expected
+            );
         }
-        assert_eq!(parse_update_units(&[None]), "unknown");
+        assert_eq!(parse_update_units(&UPDATE_UNITS, &[None]).value, "unknown");
         assert_eq!(parse_apt_auto("AUTO='1'\n"), "on");
         assert_eq!(parse_apt_auto("AUTO='0'"), "off");
         assert_eq!(parse_apt_auto("bad"), "unknown");
@@ -521,9 +630,10 @@ mod v31_tests {
         }
         let installation = parse_apt_auto("AUTO='1'\nENABLE='0'");
         assert_eq!(
-            parse_update_units(&[Some(format!(
+            parse_update_units(&UPDATE_UNITS, &[Some(format!(
                 "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nInstallUpdates={installation}"
-            ))]),
+            ))])
+            .value,
             "off"
         );
     }
@@ -635,5 +745,131 @@ mod detection_tests {
             "linux_detection_marker = {:?}",
             event_markers().antimalware_detection
         );
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    use open_pact_core::ControlValue;
+
+    fn at(year: i32, month: time::Month, day: u8) -> OffsetDateTime {
+        time::Date::from_calendar_date(year, month, day)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+    }
+
+    #[test]
+    fn a_disabled_or_download_only_update_unit_is_named() {
+        let download_only =
+            "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nInstallUpdates=off";
+        let reading = parse_update_units(&UPDATE_UNITS, &[Some(download_only.into())]);
+        assert_eq!(reading.value, "off");
+        assert_eq!(
+            reading.causes,
+            vec![Cause::UpdatesDownloadOnly {
+                unit: "apt-daily-upgrade.timer".into()
+            }]
+        );
+        let disabled =
+            "LoadState=loaded\nUnitFileState=disabled\nActiveState=active\nInstallUpdates=on";
+        let reading = parse_update_units(
+            &UPDATE_UNITS,
+            &[Some("LoadState=not-found".into()), Some(disabled.into())],
+        );
+        assert_eq!(reading.value, "off");
+        assert_eq!(
+            reading.causes,
+            vec![Cause::UpdateTimerOff {
+                unit: "dnf-automatic.timer".into()
+            }]
+        );
+        // A read that failed leaves the value unknown, and the unit that was read stays named.
+        let reading = parse_update_units(&UPDATE_UNITS, &[None, Some(disabled.into())]);
+        assert_eq!(reading.value, "unknown");
+        assert_eq!(
+            reading.causes,
+            vec![Cause::UpdateTimerOff {
+                unit: "dnf-automatic.timer".into()
+            }]
+        );
+        let on = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nInstallUpdates=on";
+        let reading = parse_update_units(&UPDATE_UNITS, &[Some(on.into())]);
+        assert_eq!(reading.value, "on");
+        assert!(reading.causes.is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_old_clamav_database_is_named() {
+        let now = at(2026, time::Month::December, 6);
+        let none = signature_reading(Ok(None), now);
+        assert_eq!(none.value, "unknown");
+        assert_eq!(none.causes, vec![Cause::ClamavNoDatabase]);
+        let stale = signature_reading(Ok(Some(at(2026, time::Month::December, 1))), now);
+        assert_ne!(stale.value, "unknown");
+        assert_eq!(
+            stale.causes,
+            vec![Cause::ClamavDatabaseFrom {
+                date: "2026-12-01".into()
+            }]
+        );
+        let unreadable = signature_reading(Err(()), now);
+        assert_eq!(unreadable.value, "unknown");
+        assert!(unreadable.causes.is_empty());
+    }
+
+    #[test]
+    fn the_boot_date_and_the_administrator_account_are_named() {
+        let now = at(2026, time::Month::December, 10) + time::Duration::hours(12);
+        let reading = parse_uptime_reading("172800.50 100000.25", now);
+        assert_eq!(reading.value, ControlValue::Integer(2));
+        assert_eq!(
+            reading.causes,
+            vec![Cause::BootedAt {
+                date: "2026-12-08".into()
+            }]
+        );
+        assert_eq!(parse_uptime_reading("unknown", now).value, "unknown");
+        assert_eq!(
+            account_reading("admin".into()).causes,
+            vec![Cause::AdminAccount]
+        );
+        assert!(account_reading("standard".into()).causes.is_empty());
+    }
+
+    #[test]
+    fn an_old_journal_entry_is_dated_and_a_permission_hint_is_named() {
+        let now = OffsetDateTime::from_unix_timestamp(1_791_964_800).unwrap();
+        let micros = (now.unix_timestamp() - 10 * 86400) * 1_000_000;
+        let text = format!("{{\"__REALTIME_TIMESTAMP\":\"{micros}\"}}\n");
+        let reading = parse_journal_reading(&text, now);
+        assert_eq!(reading.value, ControlValue::Integer(10));
+        assert_eq!(
+            reading.causes,
+            vec![Cause::JournalOldest {
+                date: "2026-10-04".into()
+            }]
+        );
+        let hinted = parse_journal_reading(
+            &(text + "Hint: You are currently not seeing messages from other users.\n"),
+            now,
+        );
+        assert_eq!(hinted.value, "unknown");
+        assert_eq!(hinted.causes, vec![Cause::NeedsAdmin]);
+    }
+
+    #[test]
+    fn a_refusal_of_the_whole_journal_is_a_missing_right_and_no_other_failure_is() {
+        assert_eq!(
+            journal_access_causes(
+                "No journal files were opened due to insufficient permissions.\n"
+            ),
+            vec![Cause::NeedsAdmin]
+        );
+        for text in ["", "Failed to open journal: No such file or directory\n"] {
+            assert!(journal_access_causes(text).is_empty(), "{text}");
+        }
     }
 }

@@ -529,8 +529,8 @@ pub fn manifest_why() -> open_pact_core::Manifest {
 
 /// A Windows device that the company refused at 10:00 for one control: `id` has `value` and the
 /// manifest of `manifest_why` and the gateway agree. `check` is the later check of the app.
-fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
-    why_report_on(Os::Windows, &manifest_why(), finding, fix, id, value)
+fn why_report(os: Os, finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
+    why_report_on(os, &manifest_why(), finding, fix, id, value)
 }
 
 /// `why_report` for the device of `os`, with the manifest that holds the control.
@@ -619,6 +619,7 @@ pub fn why_macos_check() -> ClaimReport {
 /// computer: the card says why, names the page that the check reads, and opens it.
 pub fn report_why_windows() -> Report {
     why_report(
+        Os::Windows,
         "screen_lock = none, max 5 required",
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
         "screen_lock",
@@ -639,6 +640,7 @@ pub fn why_windows_check() -> ClaimReport {
 /// command for an administrator terminal.
 pub fn report_why_policy() -> Report {
     why_report(
+        Os::Windows,
         "screen_lock = 20, max 5 required",
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver.",
         "screen_lock",
@@ -660,6 +662,7 @@ pub fn why_policy_check() -> ClaimReport {
 /// installs it.
 pub fn report_why_admin() -> Report {
     let mut report = why_report(
+        Os::Windows,
         "process_audit = unknown, on required",
         open_pact_client::NEEDS_ADMIN_STEPS,
         "process_audit",
@@ -675,6 +678,7 @@ pub fn report_why_admin() -> Report {
 /// task of the user): the card has no button and tells the owner to ask IT.
 pub fn report_why_nobutton() -> Report {
     why_report(
+        Os::Windows,
         "process_audit = unknown, on required",
         open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS,
         "process_audit",
@@ -695,6 +699,7 @@ pub fn why_admin_check() -> ClaimReport {
 /// 12, and 30 are required. The card names both logs and the day when the check passes.
 pub fn report_why_log() -> Report {
     why_report(
+        Os::Windows,
         "log_oldest_record_days = 12, min 30 required",
         "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
         "log_oldest_record_days",
@@ -712,6 +717,28 @@ pub fn why_log_check() -> ClaimReport {
             system: 12,
             // 2026-11-04T14:30:00Z, 12 days before the check: the oldest record of the System log.
             oldest: Some(1793802600),
+        }],
+    )
+}
+
+/// A Linux screen lock that is off on KDE: the card says why, and opens the KDE Screen Locking page.
+pub fn report_why_linux() -> Report {
+    why_report(
+        Os::Linux,
+        "screen_lock = none, max 5 required",
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after 5 min or less.",
+        "screen_lock",
+        ControlValue::from("none"),
+    )
+}
+
+/// The check of `report_why_linux`: the automatic lock is off on KDE.
+pub fn why_linux_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::from("none"),
+        vec![open_pact_client::Cause::LockOff {
+            desktop: "KDE".into(),
         }],
     )
 }

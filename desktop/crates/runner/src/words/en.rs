@@ -1724,10 +1724,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "This system has no built-in remote wipe that the app can check. Tell IT.",
     ),
     (
-        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
-        "Ask IT to encrypt the disk.",
-    ),
-    (
         "This control applies only to macOS, so it needs no fix on this system.",
         "This rule is only for Macs. You do not need to do anything.",
     ),

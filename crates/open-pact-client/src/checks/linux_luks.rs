@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::exec::run_status;
+use super::{Cause, Reading};
 
 #[derive(Deserialize)]
 struct BlockTree {
@@ -42,17 +43,21 @@ impl Unlock {
     }
 }
 
-pub fn preboot_auth() -> ControlValue {
+pub fn preboot_auth_reading() -> Reading {
+    let unknown = |causes: Vec<Cause>| Reading {
+        value: Unlock::Unknown.value(),
+        causes,
+    };
     let Ok(cmdline) = std::fs::read("/proc/cmdline") else {
-        return Unlock::Unknown.value();
+        return unknown(Vec::new());
     };
     if kernel_cmdline_result(&cmdline).is_some() {
-        return Unlock::Unknown.value();
+        return unknown(vec![Cause::LuksInKernelCmdline]);
     }
     let crypttab = match std::fs::read_to_string("/etc/crypttab") {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Ok(crypttab) => crypttab,
-        Err(_) => return Unlock::Unknown.value(),
+        Err(_) => return unknown(Vec::new()),
     };
     let config = BootConfig::parse(&crypttab);
     let Some(output) = run_status(
@@ -66,17 +71,53 @@ pub fn preboot_auth() -> ControlValue {
         ],
     )
     .filter(|r| r.success) else {
-        return Unlock::Unknown.value();
+        return unknown(Vec::new());
     };
-    inspect_tree(&output.text, |device, mapping| {
-        let metadata = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device])
-            .filter(|r| r.success);
+    let mut needs_admin = false;
+    let mut try_empty = false;
+    let unlock = inspect_tree(&output.text, |device, mapping| {
+        let ran = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device]);
+        // Only the refusal of cryptsetup itself shows that this run lacks the rights.
+        needs_admin |= ran
+            .as_ref()
+            .is_some_and(|r| !r.success && permission_denied(&r.text));
+        let metadata = ran.filter(|r| r.success);
+        // Only a line of the volume that holds the root or swap says how that volume unlocks.
+        try_empty |= config.try_empty_password(mapping);
         unlock_from(
             config.key(mapping),
             metadata.as_ref().map(|r| r.text.as_str()),
         )
-    })
-    .value()
+    });
+    Reading {
+        value: unlock.value(),
+        causes: unlock_causes(unlock, try_empty, needs_admin),
+    }
+}
+
+/// The facts that explain the boot unlock: why no passphrase is asked, or why the unlock is not read.
+fn unlock_causes(unlock: Unlock, try_empty: bool, needs_admin: bool) -> Vec<Cause> {
+    match unlock {
+        Unlock::None => vec![Cause::NoLuks],
+        Unlock::Hardware => vec![Cause::HardwareKeyOnly],
+        Unlock::Unknown => {
+            let mut causes = Vec::new();
+            if try_empty {
+                causes.push(Cause::TryEmptyPassword);
+            }
+            if needs_admin {
+                causes.push(Cause::NeedsAdmin);
+            }
+            causes
+        }
+        Unlock::Secret => Vec::new(),
+    }
+}
+
+/// Whether the text of a failed `cryptsetup` says that the account may not read the device.
+fn permission_denied(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("permission denied") || text.contains("operation not permitted")
 }
 
 /// `cryptsetup_json` is None when the cryptsetup call failed. Then the tokens are unknown, so the
@@ -299,6 +340,19 @@ impl<'a> BootConfig<'a> {
         Self { devices }
     }
 
+    /// Whether the crypttab entry of `mapping` tries an empty passphrase before it asks for one.
+    fn try_empty_password(&self, mapping: &str) -> bool {
+        self.devices
+            .iter()
+            .filter(|device| device.mapping == mapping)
+            .any(|device| {
+                device
+                    .options
+                    .as_ref()
+                    .is_some_and(|o| o.try_empty_password)
+            })
+    }
+
     fn key(&self, mapping: &str) -> BootKey<'a> {
         let mut devices = self
             .devices
@@ -477,6 +531,37 @@ mod tests {
             parse_metadata(r#"{"keyslots":{},"tokens":{}}"#),
             Unlock::Unknown
         );
+    }
+
+    #[test]
+    fn only_a_refusal_of_cryptsetup_shows_missing_rights() {
+        assert!(permission_denied(
+            "Cannot open device /dev/sda3, permission denied.\n"
+        ));
+        assert!(permission_denied("Operation not permitted"));
+        // A missing tool, a header that is no LUKS header or a crash show nothing about rights.
+        assert!(!permission_denied(
+            "Device /dev/sda3 is not a valid LUKS device."
+        ));
+        assert!(!permission_denied(""));
+    }
+
+    #[test]
+    fn a_password_slot_next_to_a_key_without_pin_leaves_the_unlock_hardware_only() {
+        // The steps name what the check needs: adding a password slot does not change the value.
+        let metadata = json!({
+            "keyslots":{"0":{},"1":{}},
+            "tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":false}}
+        })
+        .to_string();
+        assert_eq!(parse_metadata(&metadata), Unlock::Hardware);
+        // The key with a PIN, and no other slot, reads as a secret.
+        let with_pin = json!({
+            "keyslots":{"0":{}},
+            "tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":true}}
+        })
+        .to_string();
+        assert_eq!(parse_metadata(&with_pin), Unlock::Secret);
     }
 
     #[test]
@@ -729,5 +814,44 @@ mod crypttab_tests {
         ] {
             assert_eq!(parse_crypttab(line, "root"), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_cause_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_root_or_swap_is_no_luks_and_a_hardware_key_is_named() {
+        assert_eq!(
+            unlock_causes(Unlock::None, false, false),
+            vec![Cause::NoLuks]
+        );
+        assert_eq!(
+            unlock_causes(Unlock::Hardware, false, false),
+            vec![Cause::HardwareKeyOnly]
+        );
+        assert!(unlock_causes(Unlock::Secret, false, false).is_empty());
+    }
+
+    #[test]
+    fn an_unread_unlock_names_the_empty_passphrase_and_the_missing_rights() {
+        assert_eq!(
+            unlock_causes(Unlock::Unknown, true, true),
+            vec![Cause::TryEmptyPassword, Cause::NeedsAdmin]
+        );
+        assert!(unlock_causes(Unlock::Unknown, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_crypttab_empty_passphrase_entry_is_seen_in_the_config() {
+        let config = BootConfig::parse(
+            "root UUID=fictional none try-empty-password=yes\ndata UUID=other none luks",
+        );
+        assert!(config.try_empty_password("root"));
+        // The line of a volume that holds no root or swap does not explain the unlock of the root.
+        assert!(!config.try_empty_password("data"));
+        assert!(!config.try_empty_password("other"));
+        assert!(!BootConfig::parse("root UUID=fictional none luks").try_empty_password("root"));
     }
 }

@@ -201,7 +201,7 @@ macro_rules! ignore_input {
 }
 
 /// A check that needs nothing from the input and returns its causes too.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 macro_rules! reading {
     ($check:expr) => {
         |_: &CheckInput<'_>| ($check)()
@@ -209,7 +209,7 @@ macro_rules! reading {
 }
 
 /// A reading with a value and no causes.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", test))]
 fn plain(value: impl Into<ControlValue>) -> Reading {
     Reading::from(value.into())
 }
@@ -283,50 +283,50 @@ const MACOS: Registry = &[
 
 #[cfg(any(target_os = "linux", test))]
 const LINUX: Registry = &[
-    ("os_auto_updates", ignore_input!(linux_v3::os_auto_updates)),
+    (
+        "os_auto_updates",
+        reading!(linux_v3::os_auto_updates_reading),
+    ),
     // Linux cannot prove on-access scanning, so the control stays registered and reports unknown.
     ("antimalware_realtime", ignore_input!(common::unknown)),
     ("antimalware_active_threats", ignore_input!(common::unknown)),
-    ("work_account", ignore_input!(linux_v3::work_account)),
-    ("uptime_days", ignore_input!(linux_v3::uptime_days)),
-    (
-        "disk_encryption",
-        ignore_input!(|| linux::disk_encryption().into()),
-    ),
-    ("firewall", ignore_input!(|| linux::firewall().into())),
+    ("work_account", reading!(linux_v3::work_account_reading)),
+    ("uptime_days", reading!(linux_v3::uptime_days_reading)),
+    ("disk_encryption", reading!(linux::disk_encryption_reading)),
+    ("firewall", reading!(linux::firewall_reading)),
     ("sip_enabled", ignore_input!(common::not_applicable)),
     ("gatekeeper", ignore_input!(common::not_applicable)),
     ("screen_lock", |input| {
-        plain(match check_version(input, "screen_lock") {
-            2 => linux::screen_lock_minutes(),
-            _ => linux::screen_lock().into(),
-        })
+        match check_version(input, "screen_lock") {
+            2 => linux::screen_lock_minutes_reading(),
+            _ => linux::screen_lock_reading(),
+        }
     }),
+    ("os_supported", reading!(linux::os_supported_reading)),
     (
-        "os_supported",
-        ignore_input!(|| linux::os_supported().into()),
+        "os_patch_age_days",
+        reading!(linux::os_patch_age_days_reading),
     ),
-    ("os_patch_age_days", ignore_input!(linux::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
-    ("auto_login", ignore_input!(|| linux::auto_login().into())),
-    ("secure_boot", ignore_input!(|| linux::secure_boot().into())),
+    ("auto_login", reading!(linux::auto_login_reading)),
+    ("secure_boot", reading!(linux::secure_boot_reading)),
     (
         "antimalware_active",
-        ignore_input!(|| linux::antimalware_active().into()),
+        reading!(linux::antimalware_active_reading),
     ),
-    ("preboot_auth", ignore_input!(linux_luks::preboot_auth)),
+    ("preboot_auth", reading!(linux_luks::preboot_auth_reading)),
     (
         "antimalware_signature_age_days",
-        ignore_input!(linux_v3::antimalware_signature_age_days),
+        reading!(linux_v3::antimalware_signature_age_days_reading),
     ),
     (
         "antimalware_full_scan_age_days",
         ignore_input!(common::unknown),
     ),
-    ("web_protection", ignore_input!(|| browsers::linux().into())),
+    ("web_protection", reading!(browsers::linux_reading)),
     (
         "log_oldest_record_days",
-        ignore_input!(linux_v3::log_oldest_record_days),
+        reading!(linux_v3::log_oldest_record_days_reading),
     ),
     ("process_audit", ignore_input!(common::not_applicable)),
     ("remote_wipe", ignore_input!(common::not_applicable)),
@@ -477,30 +477,37 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("password_min_length", macos_v3::password_min_length),
     ];
     const LINUX: LegacyRegistry = &[
-        ("os_auto_updates", linux_v3::os_auto_updates),
+        ("os_auto_updates", || {
+            linux_v3::os_auto_updates_reading().value
+        }),
         ("antimalware_realtime", common::unknown),
         ("antimalware_active_threats", common::unknown),
-        ("work_account", linux_v3::work_account),
-        ("uptime_days", linux_v3::uptime_days),
-        ("disk_encryption", || linux::disk_encryption().into()),
-        ("firewall", || linux::firewall().into()),
+        ("work_account", || linux_v3::work_account_reading().value),
+        ("uptime_days", || linux_v3::uptime_days_reading().value),
+        ("disk_encryption", || linux::disk_encryption_reading().value),
+        ("firewall", || linux::firewall_reading().value),
         ("sip_enabled", common::not_applicable),
         ("gatekeeper", common::not_applicable),
-        ("screen_lock", || linux::screen_lock().into()),
-        ("os_supported", || linux::os_supported().into()),
-        ("os_patch_age_days", linux::os_patch_age_days),
+        ("screen_lock", || linux::screen_lock_reading().value),
+        ("os_supported", || linux::os_supported_reading().value),
+        ("os_patch_age_days", || {
+            linux::os_patch_age_days_reading().value
+        }),
         ("password_set", common::unknown),
-        ("auto_login", || linux::auto_login().into()),
-        ("secure_boot", || linux::secure_boot().into()),
-        ("antimalware_active", || linux::antimalware_active().into()),
-        ("preboot_auth", linux_luks::preboot_auth),
-        (
-            "antimalware_signature_age_days",
-            linux_v3::antimalware_signature_age_days,
-        ),
+        ("auto_login", || linux::auto_login_reading().value),
+        ("secure_boot", || linux::secure_boot_reading().value),
+        ("antimalware_active", || {
+            linux::antimalware_active_reading().value
+        }),
+        ("preboot_auth", || linux_luks::preboot_auth_reading().value),
+        ("antimalware_signature_age_days", || {
+            linux_v3::antimalware_signature_age_days_reading().value
+        }),
         ("antimalware_full_scan_age_days", common::unknown),
-        ("web_protection", || browsers::linux().into()),
-        ("log_oldest_record_days", linux_v3::log_oldest_record_days),
+        ("web_protection", || browsers::linux_reading().value),
+        ("log_oldest_record_days", || {
+            linux_v3::log_oldest_record_days_reading().value
+        }),
         ("process_audit", common::not_applicable),
         ("remote_wipe", common::not_applicable),
         ("powershell_logging", common::not_applicable),

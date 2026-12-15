@@ -183,6 +183,58 @@ pub enum Cause {
     AdminAccount,
     /// Uptime: the computer last started on this day.
     BootedAt { date: String },
+    /// Linux screen lock: the automatic lock is off in `desktop`.
+    LockOff { desktop: String },
+    /// Linux screen lock: the screen locks `secs` after the last input.
+    LockAfter { secs: u64 },
+    /// GNOME screen lock: the screen never goes idle (Blank Screen is Never), so the lock never
+    /// starts, whatever the lock setting says.
+    ScreenNeverIdle,
+    /// Linux screen lock: the desktop is one that the client does not read.
+    DesktopNotChecked { desktop: String },
+    /// Linux screen lock: the session names no desktop, so the client cannot tell which lock to read.
+    DesktopNotNamed,
+    /// Linux disk encryption: these local devices hold data with no encryption layer above them.
+    UnencryptedDevices { names: String },
+    /// Linux firewall: neither firewalld nor ufw reports a state.
+    FirewallNotRead,
+    /// Linux antimalware: the ClamAV service is not running.
+    ClamavInactive,
+    /// Linux auto login: a display manager logs a user in without a password.
+    AutoLoginOn,
+    /// Linux: the release no longer receives security updates. `release` names it, for example
+    /// "Ubuntu 22.04".
+    DistroEnded { release: String },
+    /// Linux: the client has no support-end table for the distribution `id`.
+    DistroNotChecked { id: String },
+    /// Linux boot unlock: a device with the root or swap has no LUKS layer, so no passphrase is asked.
+    NoLuks,
+    /// Linux boot unlock: a hardware key without a PIN opens a volume with the root or swap at boot.
+    HardwareKeyOnly,
+    /// Linux boot unlock: the kernel command line names a LUKS device, so the unlock is not read.
+    LuksInKernelCmdline,
+    /// Linux boot unlock: crypttab tries an empty passphrase at boot, so the unlock is not read.
+    TryEmptyPassword,
+    /// Linux updates: the automatic update unit `unit` is not turned on.
+    UpdateTimerOff { unit: String },
+    /// Linux updates: the unit `unit` downloads updates and does not install them.
+    UpdatesDownloadOnly { unit: String },
+    /// Linux antivirus: ClamAV has no virus database.
+    ClamavNoDatabase,
+    /// Linux antivirus: the newest ClamAV virus database is from `date` (YYYY-MM-DD).
+    ClamavDatabaseFrom { date: String },
+    /// Apps of a packaging that the client does not read, where a browser may be. `browser` names
+    /// the packaging: "Flatpak" or "Snap".
+    SandboxedBrowser { browser: String },
+    /// The client finds no browser in the places it reads.
+    NoBrowser,
+    /// The oldest journal entry that this account can read is from `date` (YYYY-MM-DD).
+    JournalOldest { date: String },
+    /// Linux patch age: the package manager lists security updates that are not installed.
+    SecurityUpdatesPending,
+    /// Linux patch age: the last whole-system upgrade in the package history is from `date`
+    /// (YYYY-MM-DD).
+    LastUpgradeAt { date: String },
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -351,6 +403,79 @@ impl fmt::Display for Cause {
             Cause::LegacyBoot => f.write_str("The client found no Secure Boot state. This computer probably starts in legacy BIOS mode."),
             Cause::AdminAccount => f.write_str("This account is an administrator."),
             Cause::BootedAt { date } => write!(f, "The computer last started on {date}."),
+            Cause::LockOff { desktop } => write!(
+                f,
+                "The automatic screen lock is turned off in {desktop}."
+            ),
+            Cause::LockAfter { secs } => {
+                write!(f, "The screen locks {} after the last input.", span(*secs))
+            }
+            Cause::ScreenNeverIdle => f.write_str(
+                "The screen never goes idle, because Blank Screen is set to Never. The automatic lock never starts.",
+            ),
+            Cause::DesktopNotChecked { desktop } => write!(
+                f,
+                "The client does not read the screen lock of {desktop}. It reads GNOME and KDE only."
+            ),
+            Cause::DesktopNotNamed => f.write_str(
+                "The session names no desktop, so the client cannot tell which screen lock to read. It reads GNOME and KDE only.",
+            ),
+            Cause::UnencryptedDevices { names } => write!(
+                f,
+                "These devices hold data and have no encryption layer: {names}."
+            ),
+            Cause::FirewallNotRead => f.write_str("Neither firewalld nor ufw reports a state."),
+            Cause::ClamavInactive => f.write_str("The ClamAV service is not running."),
+            Cause::AutoLoginOn => {
+                f.write_str("A display manager logs a user in without a password.")
+            }
+            Cause::DistroEnded { release } => {
+                write!(f, "{release} no longer receives security updates.")
+            }
+            Cause::DistroNotChecked { id } => {
+                write!(f, "The client does not check the support end of {id}.")
+            }
+            Cause::NoLuks => f.write_str(
+                "A device with the root or swap has no LUKS encryption, so no passphrase is asked at boot.",
+            ),
+            Cause::HardwareKeyOnly => f.write_str(
+                "A key without a PIN (TPM2, FIDO2 or Clevis) unlocks a volume with the root or swap at boot, so no passphrase is asked.",
+            ),
+            Cause::LuksInKernelCmdline => f.write_str(
+                "The kernel command line names a LUKS device, so the client cannot read how it unlocks.",
+            ),
+            Cause::TryEmptyPassword => f.write_str(
+                "The crypttab entry tries an empty passphrase at boot, so the client cannot read how it unlocks.",
+            ),
+            Cause::UpdateTimerOff { unit } => {
+                write!(f, "The automatic update timer {unit} is not turned on.")
+            }
+            Cause::UpdatesDownloadOnly { unit } => {
+                write!(f, "{unit} downloads updates but does not install them.")
+            }
+            Cause::ClamavNoDatabase => {
+                f.write_str("ClamAV has no virus database on this computer.")
+            }
+            Cause::ClamavDatabaseFrom { date } => {
+                write!(f, "The ClamAV virus database is from {date}.")
+            }
+            Cause::SandboxedBrowser { browser } => write!(
+                f,
+                "The computer has {browser} apps. The client does not read a browser that is installed that way."
+            ),
+            Cause::NoBrowser => {
+                f.write_str("The client finds no browser in the places it reads.")
+            }
+            Cause::JournalOldest { date } => write!(
+                f,
+                "The oldest journal entry that this account can read is from {date}."
+            ),
+            Cause::SecurityUpdatesPending => f.write_str(
+                "The package manager lists security updates that are not installed.",
+            ),
+            Cause::LastUpgradeAt { date } => {
+                write!(f, "The last full upgrade in the package history is from {date}.")
+            }
             Cause::Other => Ok(()),
         }
     }
@@ -500,6 +625,55 @@ impl Cause {
             Cause::BootedAt {
                 date: "2026-11-30".into(),
             },
+            Cause::LockOff {
+                desktop: "GNOME".into(),
+            },
+            Cause::LockAfter { secs: 1200 },
+            Cause::ScreenNeverIdle,
+            Cause::DesktopNotChecked {
+                desktop: "XFCE".into(),
+            },
+            Cause::DesktopNotNamed,
+            Cause::UnencryptedDevices {
+                names: "sda3 (swap), sdb1 (/home)".into(),
+            },
+            Cause::FirewallNotRead,
+            Cause::ClamavInactive,
+            Cause::AutoLoginOn,
+            Cause::DistroEnded {
+                release: "Ubuntu 22.04".into(),
+            },
+            Cause::DistroNotChecked {
+                id: "debian".into(),
+            },
+            Cause::NoLuks,
+            Cause::HardwareKeyOnly,
+            Cause::LuksInKernelCmdline,
+            Cause::TryEmptyPassword,
+            Cause::UpdateTimerOff {
+                unit: "apt-daily-upgrade.timer".into(),
+            },
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf-automatic-install.timer".into(),
+            },
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf5-automatic.timer".into(),
+            },
+            Cause::ClamavNoDatabase,
+            Cause::ClamavDatabaseFrom {
+                date: "2026-12-01".into(),
+            },
+            Cause::SandboxedBrowser {
+                browser: "Flatpak".into(),
+            },
+            Cause::NoBrowser,
+            Cause::JournalOldest {
+                date: "2026-11-01".into(),
+            },
+            Cause::SecurityUpdatesPending,
+            Cause::LastUpgradeAt {
+                date: "2026-11-20".into(),
+            },
             Cause::Other,
         ]
     }
@@ -567,6 +741,8 @@ pub enum Pane {
     WindowsRecovery,
     /// Settings: Other users.
     WindowsOtherUsers,
+    /// The KDE screen locking page.
+    KdeScreenLocking,
 }
 
 #[cfg(test)]
@@ -644,7 +820,31 @@ mod tests {
             Cause::LegacyBoot => 64,
             Cause::AdminAccount => 65,
             Cause::BootedAt { .. } => 66,
-            Cause::Other => 67,
+            Cause::LockOff { .. } => 67,
+            Cause::LockAfter { .. } => 68,
+            Cause::ScreenNeverIdle => 69,
+            Cause::DesktopNotChecked { .. } => 70,
+            Cause::DesktopNotNamed => 71,
+            Cause::UnencryptedDevices { .. } => 72,
+            Cause::FirewallNotRead => 73,
+            Cause::ClamavInactive => 74,
+            Cause::AutoLoginOn => 75,
+            Cause::DistroEnded { .. } => 76,
+            Cause::DistroNotChecked { .. } => 77,
+            Cause::NoLuks => 78,
+            Cause::HardwareKeyOnly => 79,
+            Cause::LuksInKernelCmdline => 80,
+            Cause::TryEmptyPassword => 81,
+            Cause::UpdateTimerOff { .. } => 82,
+            Cause::UpdatesDownloadOnly { .. } => 83,
+            Cause::ClamavNoDatabase => 84,
+            Cause::ClamavDatabaseFrom { .. } => 85,
+            Cause::SandboxedBrowser { .. } => 86,
+            Cause::NoBrowser => 87,
+            Cause::JournalOldest { .. } => 88,
+            Cause::SecurityUpdatesPending => 89,
+            Cause::LastUpgradeAt { .. } => 90,
+            Cause::Other => 91,
         }
     }
 
@@ -655,7 +855,7 @@ mod tests {
         places.dedup();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 68);
+        assert_eq!(places.len(), 92);
     }
 
     #[test]
@@ -709,6 +909,19 @@ mod tests {
         assert_eq!(span(30), "30 s");
         assert_eq!(span(300), "5 min");
         assert_eq!(span(305), "5 min 5 s");
+    }
+
+    /// A sentence that the app words in Czech holds no English label of its own: a name, a path or a
+    /// number is data, and a placeholder such as "(not set)" is not.
+    #[test]
+    fn no_sentence_holds_an_english_label_of_its_own() {
+        for cause in Cause::examples() {
+            let sentence = cause.to_string();
+            for label in ["(not set)", "not mounted"] {
+                assert!(!sentence.contains(label), "{sentence}");
+            }
+        }
+        assert!(Cause::DesktopNotNamed.to_string().contains("no desktop"));
     }
 
     #[test]

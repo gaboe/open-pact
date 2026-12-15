@@ -1302,8 +1302,12 @@ async fn check_json_prints_the_accepted_claim() {
     assert_eq!(controls[0]["id"], "os_supported");
     assert!(controls[0]["ok"].is_boolean());
     assert!(controls[0].get("value").is_some());
-    // A control with no cause prints no `causes` key.
-    assert!(controls[0].get("causes").is_none());
+    // The causes are the reading of the host that runs the test: Debian names a distribution that the
+    // client does not check. The key is missing when there is none (json_out has that test with a
+    // fixed input), and a list of facts otherwise.
+    if let Some(causes) = controls[0].get("causes") {
+        assert!(causes.as_array().is_some_and(|list| !list.is_empty()));
+    }
     assert!(
         fixture
             .gateway

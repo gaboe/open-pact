@@ -3149,10 +3149,10 @@ mod tests {
                 with_english += 1;
             }
         }
-        // The English words rewrite 16 fix hints in plain words. The Windows startup hint keeps the
+        // The English words rewrite 15 fix hints in plain words. The Windows startup hint keeps the
         // client's English text, so it has no English entry; taking a rewrite out of the table fails here.
         assert!(
-            with_english >= 16,
+            with_english >= 15,
             "only {with_english} fix hints keep an English text"
         );
     }
@@ -3383,6 +3383,45 @@ mod cause_words_tests {
                         );
                         texts.extend(fix.map(|fix| fix.steps.into_owned()));
                     }
+                }
+            }
+        }
+        let limit = Accepted::Max(Maximum { max: 5 });
+        let cases = [
+            ("screen_lock", "none", Os::Windows),
+            ("screen_lock", "none", Os::Linux),
+            ("disk_encryption", "none", Os::Linux),
+            ("firewall", "unknown", Os::Linux),
+            ("antimalware_active", "no", Os::Linux),
+            ("os_supported", "no", Os::Linux),
+            ("preboot_auth", "unknown", Os::Linux),
+            ("os_auto_updates", "off", Os::Linux),
+            ("antimalware_signature_age_days", "unknown", Os::Linux),
+            ("web_protection", "off", Os::Linux),
+            ("web_protection", "unknown", Os::Linux),
+            ("log_oldest_record_days", "unknown", Os::Linux),
+            ("log_oldest_record_days", "5", Os::Linux),
+            ("os_patch_age_days", "unknown", Os::Linux),
+            ("os_patch_age_days", "40", Os::Linux),
+            ("password_set", "unknown", Os::Linux),
+            ("disk_encryption", "partial", Os::Linux),
+            ("auto_login", "on", Os::Linux),
+            ("uptime_days", "3", Os::Linux),
+            ("work_account", "admin", Os::Linux),
+        ];
+        for (check, value, os) in cases {
+            let rule = format!("builtin:{check}@2");
+            for required in [Some(&limit), None] {
+                // Each cause alone, and no cause: the steps of the value itself.
+                let mut sets: Vec<Vec<Cause>> = Cause::examples()
+                    .into_iter()
+                    .map(|cause| vec![cause])
+                    .collect();
+                sets.push(Vec::new());
+                for causes in sets {
+                    let fix =
+                        open_pact_client::fix_for_rule(&rule, check, value, os, required, &causes);
+                    texts.extend(fix.map(|fix| fix.steps.into_owned()));
                 }
             }
         }

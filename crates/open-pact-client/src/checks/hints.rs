@@ -40,6 +40,30 @@ const COMPLIANT: &[(&str, &[&str])] = &[
 /// The one text for a macOS control that this client never measures: the result stays unknown.
 const MAC_UNMEASURED_TEXT: &str = "This client cannot measure this on a Mac. Tell IT; running the check again does not change the result.";
 
+/// The steps for a Linux value that needs root or a group that the run did not have.
+const LINUX_NEEDS_ADMIN_STEPS: &str = "Run the client as root, for example with sudo, so that it can read this value. Ask IT if the check must run as a standard user.";
+/// The steps for the journal that the account cannot read in full.
+const JOURNAL_GROUP_STEPS: &str =
+    "Ask IT, or follow your distribution's documentation for reading the whole system journal.";
+/// The steps of each Linux area. The causes say what the check read; these steps send the owner to IT
+/// or to the distribution's documentation, with no command, package or setting.
+const UPDATES_ASK_IT_STEPS: &str =
+    "Ask IT, or follow your distribution's documentation for security updates.";
+const LUKS_ASK_IT_STEPS: &str = "Ask IT, or follow your distribution's documentation for LUKS disk encryption and the unlock at boot.";
+const CLAMAV_ASK_IT_STEPS: &str = "Ask IT, or follow your distribution's documentation for ClamAV.";
+const BROWSER_ASK_IT_STEPS: &str =
+    "Ask IT, or follow your distribution's documentation for Safe Browsing in browsers.";
+const JOURNAL_SIZE_STEPS: &str = "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.";
+const LOCK_DELAY_STEPS: &str = "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.";
+const NEVER_IDLE_STEPS: &str = "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.";
+const LOCK_OFF_NEVER_IDLE_STEPS: &str = "The automatic screen lock is off, and the screen never goes idle. GNOME: in Settings > Privacy > Screen Lock, turn on Automatic Screen Lock. In Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never. Then set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.";
+const LOCK_OFF_STEPS: &str = "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.";
+const AUTO_LOGIN_STEPS: &str = "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.";
+const LINUX_ADMIN_ACCOUNT_STEPS: &str =
+    "This account is an administrator. Ask IT whether it should work with a standard account.";
+const RESTART_STEPS: &str =
+    "Restart this computer, then run the check again. Some updates need a restart.";
+
 /// What an owner does to fix a value that fails: the steps in English, which an app words in its
 /// language, and what the app can add to them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,8 +115,17 @@ pub fn fix_for_rule(
     } else {
         1
     };
-    if !failing_on(check, value, os) {
+    if !failing(check, value) || restart_cannot_help(check, required) {
         return None;
+    }
+    // A GNOME lock that is off while the screen never goes idle needs both settings, so it has a step of
+    // its own: the step of either cause alone would leave the other one failing.
+    if check == "screen_lock"
+        && os == Os::Linux
+        && causes.iter().any(|c| matches!(c, Cause::LockOff { .. }))
+        && causes.contains(&Cause::ScreenNeverIdle)
+    {
+        return Some(Fix::from(lock_off_never_idle_steps(required)));
     }
     let by_cause = |causes: &[Cause]| {
         if MERGED.contains(&check) && os == Os::Windows {
@@ -475,6 +508,100 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             )
             .into())
         }
+        ("screen_lock", Os::Linux, Cause::LockOff { desktop }) => Some(Fix {
+            steps: lock_off_steps(required),
+            pane: linux_lock_pane(desktop),
+            command: None,
+        }),
+        ("screen_lock", Os::Linux, Cause::ScreenNeverIdle) => Some(Fix {
+            steps: never_idle_steps(required),
+            pane: None,
+            command: None,
+        }),
+        ("disk_encryption", Os::Linux, Cause::UnencryptedDevices { .. }) => {
+            Some(Cow::Borrowed(LUKS_ASK_IT_STEPS).into())
+        }
+        ("firewall", Os::Linux, Cause::FirewallNotRead) => Some(Fix {
+            steps: Cow::Borrowed(
+                "No firewall service reports a state. Install and turn on one. Ubuntu: run 'sudo apt install ufw' and then 'sudo ufw enable'. Fedora: run 'sudo dnf install firewalld' and then 'sudo systemctl enable --now firewalld'.",
+            ),
+            pane: None,
+            command: None,
+        }),
+        ("antimalware_active", Os::Linux, Cause::ClamavInactive) => {
+            Some(Cow::Borrowed(CLAMAV_ASK_IT_STEPS).into())
+        }
+        ("os_supported", Os::Linux, Cause::DistroEnded { .. }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
+            ),
+            pane: None,
+            command: None,
+        }),
+        ("preboot_auth", Os::Linux, Cause::NeedsAdmin) => {
+            Some(Cow::Borrowed(LUKS_ASK_IT_STEPS).into())
+        }
+        (_, Os::Linux, Cause::NeedsAdmin) if check == "log_oldest_record_days" => Some(Fix {
+            steps: Cow::Borrowed(JOURNAL_GROUP_STEPS),
+            pane: None,
+            command: None,
+        }),
+        (_, Os::Linux, Cause::NeedsAdmin) => Some(Fix {
+            steps: Cow::Borrowed(LINUX_NEEDS_ADMIN_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("screen_lock", Os::Linux, Cause::LockAfter { .. }) => Some(Fix {
+            steps: lock_delay_steps(required),
+            pane: None,
+            command: None,
+        }),
+        ("auto_login", Os::Linux, Cause::AutoLoginOn) => Some(Fix {
+            steps: Cow::Borrowed(AUTO_LOGIN_STEPS),
+            pane: None,
+            command: None,
+        }),
+        (
+            "preboot_auth",
+            Os::Linux,
+            Cause::NoLuks
+            | Cause::HardwareKeyOnly
+            | Cause::LuksInKernelCmdline
+            | Cause::TryEmptyPassword,
+        ) => Some(Cow::Borrowed(LUKS_ASK_IT_STEPS).into()),
+        (
+            "os_auto_updates",
+            Os::Linux,
+            Cause::UpdateTimerOff { .. } | Cause::UpdatesDownloadOnly { .. },
+        ) => Some(Cow::Borrowed(UPDATES_ASK_IT_STEPS).into()),
+        (
+            "antimalware_signature_age_days",
+            Os::Linux,
+            Cause::ClamavNoDatabase | Cause::ClamavDatabaseFrom { .. },
+        ) => Some(Cow::Borrowed(CLAMAV_ASK_IT_STEPS).into()),
+        (
+            "web_protection",
+            Os::Linux,
+            Cause::BrowserOff { .. }
+            | Cause::BrowserUnreadable { .. }
+            | Cause::SandboxedBrowser { .. }
+            | Cause::NoBrowser,
+        ) => Some(Cow::Borrowed(BROWSER_ASK_IT_STEPS).into()),
+        ("log_oldest_record_days", Os::Linux, Cause::JournalOldest { .. }) => Some(Fix {
+            steps: Cow::Borrowed(JOURNAL_SIZE_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("work_account", Os::Linux, Cause::AdminAccount) => Some(Fix {
+            steps: Cow::Borrowed(LINUX_ADMIN_ACCOUNT_STEPS),
+            pane: None,
+            command: None,
+        }),
+        ("uptime_days", Os::Linux, Cause::BootedAt { .. }) => Some(Fix {
+            steps: Cow::Borrowed(RESTART_STEPS),
+            pane: None,
+            command: None,
+        }),
         _ => None,
     }
 }
@@ -577,6 +704,62 @@ fn log_days_fix(
         pane: Some(Pane::EventViewer),
         command: None,
     })
+}
+
+/// The steps that turn the Linux screen lock on, with the longest time that the manifest allows when it names one.
+fn lock_off_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(LOCK_OFF_STEPS),
+    }
+}
+
+/// The steps for a GNOME lock that is off on a screen that never goes idle, with the longest time that the manifest allows when it names one.
+fn lock_off_never_idle_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "The automatic screen lock is off, and the screen never goes idle. GNOME: in Settings > Privacy > Screen Lock, turn on Automatic Screen Lock. In Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never. Then set Automatic Screen Lock Delay to a short time. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(LOCK_OFF_NEVER_IDLE_STEPS),
+    }
+}
+
+/// The steps for a GNOME screen that never goes idle, with the longest time that the manifest allows when it names one.
+fn never_idle_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(NEVER_IDLE_STEPS),
+    }
+}
+
+/// The steps that shorten the time before the Linux screen locks, with the longest time that the manifest allows when it names one.
+fn lock_delay_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(LOCK_DELAY_STEPS),
+    }
+}
+
+/// Whether a restart cannot fix `check`: the manifest asks for a minimum uptime, and a restart
+/// lowers the uptime.
+fn restart_cannot_help(check: &str, required: Option<&Accepted>) -> bool {
+    check == "uptime_days" && matches!(required, Some(Accepted::Min(_)))
+}
+
+/// The settings page of the automatic screen lock on the desktop that the session names. GNOME has
+/// none: its Screen Lock page has a different name in each GNOME version, and the check does not
+/// read the version, so the steps name the page and no button opens it.
+fn linux_lock_pane(desktop: &str) -> Option<Pane> {
+    desktop
+        .to_lowercase()
+        .contains("kde")
+        .then_some(Pane::KdeScreenLocking)
 }
 
 /// The steps that set the Windows screen saver: the setting that the check reads.
@@ -698,15 +881,6 @@ fn failing(check: &str, value: &str) -> bool {
         .is_some_and(|(_, good)| !good.contains(&value))
 }
 
-/// `failing` on `os`. Linux has no steps for `work_account`, so an administrator account fails only on
-/// the Mac and on Windows: a manifest may accept it, and Linux has no text for it.
-fn failing_on(check: &str, value: &str, os: Os) -> bool {
-    if check == "work_account" {
-        return os != Os::Linux && value != "standard";
-    }
-    failing(check, value)
-}
-
 fn fix_hint_version(
     check: &str,
     value: &str,
@@ -743,7 +917,12 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
         ),
         ("secure_boot" | "antimalware_active_threats", Os::Macos) => Some(MAC_UNMEASURED_TEXT),
         ("web_protection", Os::Macos) => Some("Press Check now in this app."),
-        ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
+        ("os_auto_updates" | "os_patch_age_days", Os::Linux) => Some(UPDATES_ASK_IT_STEPS),
+        ("disk_encryption" | "preboot_auth", Os::Linux) => Some(LUKS_ASK_IT_STEPS),
+        ("antimalware_active" | "antimalware_signature_age_days", Os::Linux) => {
+            Some(CLAMAV_ASK_IT_STEPS)
+        }
+        ("web_protection", Os::Linux) => Some(BROWSER_ASK_IT_STEPS),
         ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
         (
             "preboot_auth"
@@ -758,7 +937,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
 }
 
 fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
-    if !failing_on(check, value, os) {
+    if !failing(check, value) {
         return None;
     }
     if value == "unknown" {
@@ -772,20 +951,17 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
         ("remote_wipe", _) => Some("This platform does not provide a built-in remote erase check."),
+        ("work_account", Os::Linux) => Some(LINUX_ADMIN_ACCOUNT_STEPS),
+        ("uptime_days", Os::Linux) => Some(RESTART_STEPS),
         ("os_auto_updates", Os::Macos) => Some(
             "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
         ),
         ("os_auto_updates", Os::Windows) => Some(UPDATES_DEFAULT_STEPS),
-        ("os_auto_updates", _) => {
-            Some("Enable automatic security updates in the operating system update settings.")
-        }
+        ("os_auto_updates", Os::Linux) => Some(UPDATES_ASK_IT_STEPS),
         ("antimalware_realtime", Os::Macos) => Some(
             "This Mac has no antivirus switch. Install the macOS updates: System Settings > General > Software Update.",
         ),
         ("work_account", Os::Windows) => Some(ADMIN_ACCOUNT_STEPS),
-        ("work_account", _) => Some(
-            "Use a standard account for daily work. Ask IT before you change the type of an account.",
-        ),
         ("uptime_days", Os::Windows) => Some(UPTIME_STEPS),
         ("antimalware_realtime", _) => Some(
             "Enable real-time or on-access protection in the operating system antivirus settings.",
@@ -798,9 +974,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         }
         ("disk_encryption", Os::Windows) if value == "partial" => Some(BL_PARTIAL_STEPS),
         ("disk_encryption", Os::Windows) => Some(BL_OFF_STEPS),
-        ("disk_encryption", Os::Linux) => Some(
-            "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
-        ),
+        ("disk_encryption", Os::Linux) => Some(LUKS_ASK_IT_STEPS),
         ("firewall", Os::Macos) => {
             Some("Turn on the firewall: System Settings > Network > Firewall.")
         }
@@ -841,9 +1015,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Install updates: System Settings > General > Software Update.")
         }
         ("os_patch_age_days", Os::Windows) => Some("Install updates: Settings > Windows Update."),
-        ("os_patch_age_days", Os::Linux) => Some(
-            "Install updates: run 'sudo apt update && sudo apt upgrade' or 'sudo dnf upgrade'.",
-        ),
+        ("os_patch_age_days", Os::Linux) => Some(UPDATES_ASK_IT_STEPS),
         ("password_min_length", Os::Macos) => Some(
             "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
@@ -877,24 +1049,18 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("antimalware_active", Os::Windows) => {
             Some("Turn on real-time protection: Windows Security > Virus & threat protection.")
         }
-        ("antimalware_active", Os::Linux) => {
-            Some("Install and start an antimalware service such as ClamAV (clamav-daemon).")
-        }
+        ("antimalware_active", Os::Linux) => Some(CLAMAV_ASK_IT_STEPS),
         ("preboot_auth", Os::Macos) => {
             Some("Enable FileVault in System Settings > Privacy & Security > FileVault.")
         }
-        ("preboot_auth", Os::Linux) => {
-            Some("Use a passphrase to unlock the LUKS root volume before boot.")
-        }
+        ("preboot_auth", Os::Linux) => Some(LUKS_ASK_IT_STEPS),
         // No cause narrows `none`: the state of the drive is unread, so the text does not say that it is off.
         ("preboot_auth", Os::Windows) if value == "none" => Some(GENERIC_UNKNOWN_STEPS),
         ("preboot_auth", Os::Windows) => Some(PREBOOT_UNKNOWN_STEPS),
         ("antimalware_signature_age_days", Os::Macos) => Some(
             "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
         ),
-        ("antimalware_signature_age_days", Os::Linux) => {
-            Some("Update the ClamAV daily database with freshclam.")
-        }
+        ("antimalware_signature_age_days", Os::Linux) => Some(CLAMAV_ASK_IT_STEPS),
         ("web_protection", Os::Macos) => Some(
             "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of the last accepted check run in the foreground, such as Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",
         ),
@@ -915,9 +1081,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
         ),
         ("web_protection", Os::Windows) => Some(WEB_DEFAULT_STEPS),
-        ("web_protection", _) => Some(
-            "Enable fraudulent website warnings or Safe Browsing in every installed browser. Check managed policies too.",
-        ),
+        ("web_protection", _) => Some(BROWSER_ASK_IT_STEPS),
         ("log_oldest_record_days", Os::Linux) => {
             Some("Review journald storage limits and access to the system journal.")
         }
@@ -1173,9 +1337,14 @@ mod tests {
             Os::Linux,
             None,
             &[Cause::AdminAccount],
+        )
+        .unwrap();
+        assert_eq!(linux.steps, LINUX_ADMIN_ACCOUNT_STEPS);
+        assert_eq!(linux.pane, None);
+        assert_eq!(
+            fix_hint("work_account", "unknown", Os::Linux).as_deref(),
+            Some(GENERIC_UNKNOWN_STEPS)
         );
-        assert_eq!(linux, None);
-        assert_eq!(fix_hint("work_account", "unknown", Os::Linux), None);
         assert_eq!(fix_hint("work_account", "standard", Os::Macos), None);
     }
 
@@ -1307,14 +1476,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_linux_area_keeps_its_ask_it_step() {
+        for (check, step) in [
+            ("os_auto_updates", UPDATES_ASK_IT_STEPS),
+            ("disk_encryption", LUKS_ASK_IT_STEPS),
+            ("preboot_auth", LUKS_ASK_IT_STEPS),
+            ("antimalware_active", CLAMAV_ASK_IT_STEPS),
+            ("antimalware_signature_age_days", CLAMAV_ASK_IT_STEPS),
+            ("web_protection", BROWSER_ASK_IT_STEPS),
+        ] {
+            assert_eq!(
+                fix_hint(check, "unknown", Os::Linux).as_deref(),
+                Some(step),
+                "{check}"
+            );
+        }
+    }
+
+    #[test]
     fn every_failing_value_has_a_hint_on_every_os() {
         for (check, good) in COMPLIANT {
             for os in Os::ALL {
                 for value in ["none", "off", "on", "no", "31", "unknown"] {
-                    if good.contains(&value)
-                        || (*check == "secure_boot" && os == Os::Macos)
-                        || (*check == "work_account" && os == Os::Linux)
-                    {
+                    if good.contains(&value) || (*check == "secure_boot" && os == Os::Macos) {
                         continue;
                     }
                     assert!(
@@ -1347,7 +1531,7 @@ mod tests {
         );
         assert_eq!(
             fix_hint("preboot_auth", "none", Os::Linux).as_deref(),
-            Some("Use a passphrase to unlock the LUKS root volume before boot."),
+            Some(LUKS_ASK_IT_STEPS),
         );
     }
 
@@ -1598,7 +1782,7 @@ mod tests {
                 .unwrap()
         };
         assert!(steps("antimalware_full_scan_age_days", Os::Windows).contains("full scan"));
-        assert!(steps("os_patch_age_days", Os::Linux).contains("apt upgrade"));
+        assert!(steps("os_patch_age_days", Os::Linux).contains("security updates"));
         // The built-in password check reads nothing, so asking for a rerun would be wrong.
         for os in [Os::Windows, Os::Macos, Os::Linux] {
             assert!(steps("password_set", os).contains("cannot read whether a password is set"));
@@ -2290,19 +2474,321 @@ mod windows_steps_tests {
     fn every_cause_that_a_check_gives_has_steps_on_some_windows_or_mac_control() {
         let checks: Vec<&str> = COMPLIANT.iter().map(|(check, _)| *check).collect();
         for cause in Cause::examples() {
-            // The log and the XProtect data of a Mac have no setting, so their causes only explain.
+            // The log and the XProtect data of a Mac have no setting, and a Linux desktop or a
+            // distribution that the client does not read has none either, and the patch age of Linux
+            // is explained by its causes and fixed by the generic ask-IT step, so these causes only explain.
             if cause == Cause::Other
                 || cause.to_string().is_empty()
-                || matches!(cause, Cause::LogOldest { .. } | Cause::XProtectFrom { .. })
+                || matches!(
+                    cause,
+                    Cause::LogOldest { .. }
+                        | Cause::XProtectFrom { .. }
+                        | Cause::DesktopNotChecked { .. }
+                        | Cause::DesktopNotNamed
+                        | Cause::DistroNotChecked { .. }
+                        | Cause::SecurityUpdatesPending
+                        | Cause::LastUpgradeAt { .. }
+                )
             {
                 continue;
             }
             let has_steps = checks.iter().any(|check| {
-                [Os::Windows, Os::Macos]
+                Os::ALL
                     .into_iter()
                     .any(|os| cause_fix(check, os, None, &cause).is_some())
             });
             assert!(has_steps, "{cause:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod linux_cause_fix_tests {
+    use super::*;
+    use open_pact_core::Os;
+
+    #[test]
+    fn a_disabled_linux_lock_names_its_desktop_page() {
+        let fix = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            None,
+            &[Cause::LockOff {
+                desktop: "KDE".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(fix.pane, Some(Pane::KdeScreenLocking));
+        assert!(fix.steps.contains("System Settings > Screen Locking"));
+    }
+
+    #[test]
+    fn an_unread_firewall_gets_the_install_steps() {
+        let fix = fix_for_rule(
+            "builtin:firewall@1",
+            "firewall",
+            "unknown",
+            Os::Linux,
+            None,
+            &[Cause::FirewallNotRead],
+        )
+        .unwrap();
+        assert!(fix.steps.contains("sudo ufw enable"));
+        assert_eq!(fix.command, None);
+    }
+
+    #[test]
+    fn a_stopped_clamav_gets_the_generic_step() {
+        let fix = fix_for_rule(
+            "builtin:antimalware_active@1",
+            "antimalware_active",
+            "no",
+            Os::Linux,
+            None,
+            &[Cause::ClamavInactive],
+        )
+        .unwrap();
+        assert_eq!(fix.steps, CLAMAV_ASK_IT_STEPS);
+        assert_eq!(fix.command, None);
+    }
+}
+
+#[cfg(test)]
+mod linux_new_cause_tests {
+    use super::*;
+    use open_pact_core::Os;
+
+    fn fix(check: &str, value: &str, cause: Cause) -> Fix {
+        fix_for_rule(
+            &format!("builtin:{check}@1"),
+            check,
+            value,
+            Os::Linux,
+            None,
+            &[cause],
+        )
+        .unwrap_or_else(|| panic!("no fix for {check} {value}"))
+    }
+
+    #[test]
+    fn the_boot_unlock_causes_get_the_luks_step() {
+        for cause in [
+            Cause::NoLuks,
+            Cause::HardwareKeyOnly,
+            Cause::LuksInKernelCmdline,
+            Cause::TryEmptyPassword,
+        ] {
+            let fix = fix("preboot_auth", "hardware_only", cause);
+            assert_eq!(fix.steps, LUKS_ASK_IT_STEPS);
+            assert_eq!(fix.command, None);
+            assert_eq!(fix.pane, None);
+        }
+        let needs_admin = fix("preboot_auth", "unknown", Cause::NeedsAdmin);
+        assert_eq!(needs_admin.steps, LUKS_ASK_IT_STEPS);
+        assert!(!needs_admin.steps.contains("sudo"));
+    }
+
+    #[test]
+    fn the_update_and_antivirus_causes_get_their_generic_steps() {
+        for cause in [
+            Cause::UpdateTimerOff {
+                unit: "apt-daily-upgrade.timer".into(),
+            },
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf5-automatic.timer".into(),
+            },
+        ] {
+            let fix = fix("os_auto_updates", "off", cause);
+            assert_eq!(fix.steps, UPDATES_ASK_IT_STEPS);
+            assert_eq!(fix.command, None);
+        }
+        let missing = fix(
+            "antimalware_signature_age_days",
+            "unknown",
+            Cause::ClamavNoDatabase,
+        );
+        assert_eq!(missing.steps, CLAMAV_ASK_IT_STEPS);
+        let stale = fix(
+            "antimalware_signature_age_days",
+            "31",
+            Cause::ClamavDatabaseFrom {
+                date: "2026-11-14".into(),
+            },
+        );
+        assert_eq!(stale.steps, CLAMAV_ASK_IT_STEPS);
+        assert_eq!(stale.command, None);
+    }
+
+    #[test]
+    fn the_browser_causes_get_the_generic_browser_step() {
+        for cause in [
+            Cause::BrowserOff {
+                browser: "Chromium".into(),
+                profile: None,
+                policy: true,
+            },
+            Cause::BrowserOff {
+                browser: "Chromium".into(),
+                profile: Some("Default".into()),
+                policy: false,
+            },
+            Cause::BrowserUnreadable {
+                browser: "Chromium".into(),
+            },
+            Cause::SandboxedBrowser {
+                browser: "Snap".into(),
+            },
+            Cause::NoBrowser,
+        ] {
+            let fix = fix("web_protection", "off", cause);
+            assert_eq!(fix.steps, BROWSER_ASK_IT_STEPS);
+            assert_eq!(fix.command, None);
+        }
+    }
+
+    #[test]
+    fn the_journal_boot_and_account_causes_name_their_steps() {
+        assert!(
+            fix("log_oldest_record_days", "unknown", Cause::NeedsAdmin)
+                .steps
+                .contains("Ask IT")
+        );
+        assert!(
+            fix(
+                "log_oldest_record_days",
+                "5",
+                Cause::JournalOldest {
+                    date: "2026-11-01".into()
+                }
+            )
+            .steps
+            .contains("SystemMaxUse")
+        );
+        assert!(
+            fix(
+                "uptime_days",
+                "3",
+                Cause::BootedAt {
+                    date: "2026-12-01".into()
+                }
+            )
+            .steps
+            .contains("Restart this computer")
+        );
+        assert!(
+            fix("work_account", "admin", Cause::AdminAccount)
+                .steps
+                .contains("administrator")
+        );
+    }
+
+    #[test]
+    fn a_restart_does_not_help_a_minimum_uptime() {
+        let min = Accepted::Min(open_pact_core::Minimum {
+            min: 2,
+            values: Default::default(),
+        });
+        let booted = [Cause::BootedAt {
+            date: "2026-12-01".into(),
+        }];
+        assert_eq!(
+            fix_for_rule(
+                "builtin:uptime_days@1",
+                "uptime_days",
+                "1",
+                Os::Linux,
+                Some(&min),
+                &booted
+            ),
+            None
+        );
+        let max = Accepted::Max(open_pact_core::Maximum { max: 30 });
+        assert!(
+            fix_for_rule(
+                "builtin:uptime_days@1",
+                "uptime_days",
+                "40",
+                Os::Linux,
+                Some(&max),
+                &booted
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_gnome_lock_that_never_starts_names_the_blank_screen_setting_and_the_limit() {
+        let limit = Accepted::Max(open_pact_core::Maximum { max: 2 });
+        let fix = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            Some(&limit),
+            &[Cause::ScreenNeverIdle],
+        )
+        .unwrap();
+        assert!(fix.steps.contains("Screen Blank"), "{}", fix.steps);
+        assert!(fix.steps.contains("2 min or less"), "{}", fix.steps);
+        assert!(!fix.steps.contains("Ask IT"), "{}", fix.steps);
+        assert_eq!(fix.pane, None);
+        // A lock that is on and slow says the limit too.
+        let slow = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "3",
+            Os::Linux,
+            Some(&limit),
+            &[Cause::LockAfter { secs: 180 }],
+        )
+        .unwrap();
+        assert!(slow.steps.contains("2 min or less"), "{}", slow.steps);
+        // A lock that is off on GNOME has steps and no button: the check does not read the version.
+        let off = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            None,
+            &[Cause::LockOff {
+                desktop: "ubuntu:GNOME".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(off.pane, None);
+        assert!(off.steps.contains("Ask IT"), "{}", off.steps);
+        // A lock that is off on a screen that never goes idle has a step for both settings.
+        let both = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            Some(&limit),
+            &[
+                Cause::LockOff {
+                    desktop: "GNOME".into(),
+                },
+                Cause::ScreenNeverIdle,
+            ],
+        )
+        .unwrap();
+        assert!(
+            both.steps.contains("Automatic Screen Lock") && both.steps.contains("Screen Blank"),
+            "{}",
+            both.steps
+        );
+        assert!(both.steps.contains("2 min or less"), "{}", both.steps);
+    }
+
+    #[test]
+    fn the_lock_delay_and_the_automatic_login_name_their_settings() {
+        let delay = fix("screen_lock", "gt_5min", Cause::LockAfter { secs: 1200 });
+        assert!(delay.steps.contains("Automatic Screen Lock Delay"));
+        assert_eq!(delay.pane, None);
+        let login = fix("auto_login", "on", Cause::AutoLoginOn);
+        assert!(login.steps.contains("Automatic Login"));
+        assert_eq!(login.pane, None);
     }
 }
