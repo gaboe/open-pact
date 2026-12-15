@@ -1776,10 +1776,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ani firewalld, ani ufw nehlásí stav.",
     ),
     (
-        "Secure Boot is turned off in the firmware.",
-        "Secure Boot je ve firmwaru vypnutý.",
-    ),
-    (
         "The ClamAV service is not running.",
         "Služba ClamAV neběží.",
     ),
@@ -1884,10 +1880,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k bezpečnému prohlížení v prohlížečích.",
     ),
     (
-        "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.",
-        "Uchovávejte deník déle: zvyšte SystemMaxUse v /etc/systemd/journald.conf a poté spusťte 'sudo systemctl restart systemd-journald'. Zeptejte se IT, jakou nejdelší historii chce.",
-    ),
-    (
         "Ask IT, or follow your distribution's documentation for reading the whole system journal.",
         "Zeptejte se IT, nebo se řiďte dokumentací své distribuce ke čtení celého systémového deníku.",
     ),
@@ -1926,10 +1918,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.",
         "Vypněte automatické přihlašování. GNOME: Nastavení > Uživatelé, odemkněte a nastavte Automatické přihlášení na Vypnuto. KDE: Nastavení systému > Přihlašovací obrazovka (SDDM), a zrušte uživatele pro automatické přihlášení. LightDM: odeberte řádek autologin-user ze souboru /etc/lightdm/lightdm.conf nebo ze souboru v /etc/lightdm/lightdm.conf.d. Pokud je přihlašování spravované, zeptejte se IT.",
-    ),
-    (
-        "This account is an administrator. Ask IT whether it should work with a standard account.",
-        "Tento účet je správce. Zeptejte se IT, zda má s tímto počítačem pracovat přes běžný účet.",
     ),
     (
         "Restart this computer, then run the check again. Some updates need a restart.",
@@ -2150,14 +2138,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte firewall: Nastavení systému > Síť > Firewall > Zapnout.",
     ),
     (
-        "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
-        "Znovu zapněte ochranu integrity systému (SIP): spusťte Mac v režimu obnovení, otevřete Terminál, spusťte 'csrutil enable' a restartujte.",
-    ),
-    (
-        "Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.",
-        "Znovu zapněte Gatekeeper: v Terminálu spusťte 'sudo spctl --global-enable'.",
-    ),
-    (
         "Turn on 'Check for updates': System Settings > General > Software Update > Automatic Updates (i).",
         "Zapněte 'Zkontrolovat aktualizace': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
     ),
@@ -2368,10 +2348,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "The client found no Secure Boot state. This computer probably starts in legacy BIOS mode.",
         "Klient nenašel stav Secure Boot. Počítač se pravděpodobně spouští v režimu Legacy BIOS.",
-    ),
-    (
-        "This account is an administrator.",
-        "Tento účet je správce.",
     ),
     (
         "The computer last started on {}.",
@@ -2636,10 +2612,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Set a login password: run 'passwd'.",
         "Nastavte přihlašovací heslo: spusťte 'passwd'.",
-    ),
-    (
-        "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
-        "Vypněte automatické přihlášení: Nastavení systému > Uživatelé a skupiny > Automaticky se přihlásit jako > Vypnuto.",
     ),
     (
         "Turn off automatic sign-in: Settings > Accounts > Sign-in options.",

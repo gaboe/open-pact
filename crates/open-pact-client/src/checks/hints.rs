@@ -53,14 +53,11 @@ const LUKS_ASK_IT_STEPS: &str = "Ask IT, or follow your distribution's documenta
 const CLAMAV_ASK_IT_STEPS: &str = "Ask IT, or follow your distribution's documentation for ClamAV.";
 const BROWSER_ASK_IT_STEPS: &str =
     "Ask IT, or follow your distribution's documentation for Safe Browsing in browsers.";
-const JOURNAL_SIZE_STEPS: &str = "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.";
 const LOCK_DELAY_STEPS: &str = "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.";
 const NEVER_IDLE_STEPS: &str = "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.";
 const LOCK_OFF_NEVER_IDLE_STEPS: &str = "The automatic screen lock is off, and the screen never goes idle. GNOME: in Settings > Privacy > Screen Lock, turn on Automatic Screen Lock. In Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never. Then set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.";
 const LOCK_OFF_STEPS: &str = "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.";
 const AUTO_LOGIN_STEPS: &str = "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.";
-const LINUX_ADMIN_ACCOUNT_STEPS: &str =
-    "This account is an administrator. Ask IT whether it should work with a standard account.";
 const RESTART_STEPS: &str =
     "Restart this computer, then run the check again. Some updates need a restart.";
 
@@ -115,7 +112,7 @@ pub fn fix_for_rule(
     } else {
         1
     };
-    if !failing(check, value) || restart_cannot_help(check, required) {
+    if !failing_on(check, value, os) || restart_cannot_help(check, os, required) {
         return None;
     }
     // A GNOME lock that is off while the screen never goes idle needs both settings, so it has a step of
@@ -588,12 +585,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             | Cause::NoBrowser,
         ) => Some(Cow::Borrowed(BROWSER_ASK_IT_STEPS).into()),
         ("log_oldest_record_days", Os::Linux, Cause::JournalOldest { .. }) => Some(Fix {
-            steps: Cow::Borrowed(JOURNAL_SIZE_STEPS),
-            pane: None,
-            command: None,
-        }),
-        ("work_account", Os::Linux, Cause::AdminAccount) => Some(Fix {
-            steps: Cow::Borrowed(LINUX_ADMIN_ACCOUNT_STEPS),
+            steps: Cow::Borrowed(JOURNAL_GROUP_STEPS),
             pane: None,
             command: None,
         }),
@@ -746,10 +738,10 @@ fn lock_delay_steps(required: Option<&Accepted>) -> Cow<'static, str> {
     }
 }
 
-/// Whether a restart cannot fix `check`: the manifest asks for a minimum uptime, and a restart
-/// lowers the uptime.
-fn restart_cannot_help(check: &str, required: Option<&Accepted>) -> bool {
-    check == "uptime_days" && matches!(required, Some(Accepted::Min(_)))
+/// Whether a restart cannot fix `check` on `os`: on Linux the manifest asks for a minimum uptime, and
+/// a restart lowers the uptime. Windows and macOS keep their restart step.
+fn restart_cannot_help(check: &str, os: Os, required: Option<&Accepted>) -> bool {
+    os == Os::Linux && check == "uptime_days" && matches!(required, Some(Accepted::Min(_)))
 }
 
 /// The settings page of the automatic screen lock on the desktop that the session names. GNOME has
@@ -881,6 +873,15 @@ fn failing(check: &str, value: &str) -> bool {
         .is_some_and(|(_, good)| !good.contains(&value))
 }
 
+/// `failing` on `os`. Linux has no steps for `work_account`, so an administrator account fails only on
+/// the Mac and on Windows: a manifest may accept it, and Linux has no text for it.
+fn failing_on(check: &str, value: &str, os: Os) -> bool {
+    if check == "work_account" {
+        return os != Os::Linux && value != "standard";
+    }
+    failing(check, value)
+}
+
 fn fix_hint_version(
     check: &str,
     value: &str,
@@ -937,7 +938,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
 }
 
 fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
-    if !failing(check, value) {
+    if !failing_on(check, value, os) {
         return None;
     }
     if value == "unknown" {
@@ -951,7 +952,6 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
         ("remote_wipe", _) => Some("This platform does not provide a built-in remote erase check."),
-        ("work_account", Os::Linux) => Some(LINUX_ADMIN_ACCOUNT_STEPS),
         ("uptime_days", Os::Linux) => Some(RESTART_STEPS),
         ("os_auto_updates", Os::Macos) => Some(
             "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
@@ -1330,21 +1330,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(windows.pane, Some(Pane::WindowsOtherUsers));
-        let linux = fix_for_rule(
-            "builtin:work_account@1",
-            "work_account",
-            "admin",
-            Os::Linux,
-            None,
-            &[Cause::AdminAccount],
-        )
-        .unwrap();
-        assert_eq!(linux.steps, LINUX_ADMIN_ACCOUNT_STEPS);
-        assert_eq!(linux.pane, None);
-        assert_eq!(
-            fix_hint("work_account", "unknown", Os::Linux).as_deref(),
-            Some(GENERIC_UNKNOWN_STEPS)
+        assert!(
+            fix_for_rule(
+                "builtin:work_account@1",
+                "work_account",
+                "admin",
+                Os::Linux,
+                None,
+                &[Cause::AdminAccount],
+            )
+            .is_none()
         );
+        assert_eq!(fix_hint("work_account", "unknown", Os::Linux), None);
         assert_eq!(fix_hint("work_account", "standard", Os::Macos), None);
     }
 
@@ -1498,7 +1495,10 @@ mod tests {
         for (check, good) in COMPLIANT {
             for os in Os::ALL {
                 for value in ["none", "off", "on", "no", "31", "unknown"] {
-                    if good.contains(&value) || (*check == "secure_boot" && os == Os::Macos) {
+                    if good.contains(&value)
+                        || (*check == "secure_boot" && os == Os::Macos)
+                        || (*check == "work_account" && os == Os::Linux)
+                    {
                         continue;
                     }
                     assert!(
@@ -2664,7 +2664,7 @@ mod linux_new_cause_tests {
                 }
             )
             .steps
-            .contains("SystemMaxUse")
+            .contains(JOURNAL_GROUP_STEPS)
         );
         assert!(
             fix(
@@ -2677,11 +2677,47 @@ mod linux_new_cause_tests {
             .steps
             .contains("Restart this computer")
         );
-        assert!(
-            fix("work_account", "admin", Cause::AdminAccount)
-                .steps
-                .contains("administrator")
-        );
+    }
+
+    #[test]
+    fn windows_and_mac_keep_their_steps_for_a_minimum_uptime_and_an_admin_account() {
+        let min = Accepted::Min(open_pact_core::Minimum {
+            min: 2,
+            values: Default::default(),
+        });
+        let booted = [Cause::BootedAt {
+            date: "2026-12-01".into(),
+        }];
+        let windows = fix_for_rule(
+            "builtin:uptime_days@1",
+            "uptime_days",
+            "1",
+            Os::Windows,
+            Some(&min),
+            &booted,
+        )
+        .unwrap();
+        assert_eq!(windows.steps, UPTIME_STEPS);
+        let mac = fix_for_rule(
+            "builtin:uptime_days@1",
+            "uptime_days",
+            "1",
+            Os::Macos,
+            Some(&min),
+            &booted,
+        )
+        .unwrap();
+        assert_eq!(mac.steps, "Restart this Mac: Apple menu > Restart.");
+        let admin = fix_for_rule(
+            "builtin:work_account@1",
+            "work_account",
+            "admin",
+            Os::Windows,
+            None,
+            &[Cause::AdminAccount],
+        )
+        .unwrap();
+        assert_eq!(admin.steps, ADMIN_ACCOUNT_STEPS);
     }
 
     #[test]

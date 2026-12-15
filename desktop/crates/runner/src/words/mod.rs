@@ -2655,6 +2655,14 @@ mod tests {
     }
 
     #[test]
+    fn no_english_key_of_the_czech_library_is_listed_twice() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in CS.issue.library {
+            assert!(seen.insert(*key), "{key}");
+        }
+    }
+
+    #[test]
     fn a_part_of_a_key_that_ends_a_sentence_never_reaches_into_the_next_sentence() {
         let table: &[(&str, &str)] = &[("Send it under {}.", "Odeslat pod {}.")];
         assert_eq!(
