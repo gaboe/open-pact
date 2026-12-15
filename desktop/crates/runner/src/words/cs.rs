@@ -1777,8 +1777,28 @@ const LIBRARY: &[(&str, &str)] = &[
         "Spořič obrazovky se spustí po {}.",
     ),
     (
-        "The screen saver program is missing, so no screen saver starts.",
-        "Soubor spořiče obrazovky chybí, takže se žádný spořič nespustí.",
+        "Windows cannot open the screen saver program, so no screen saver starts.",
+        "Windows nemůže otevřít soubor spořiče obrazovky, takže se žádný spořič nespustí.",
+    ),
+    (
+        "A policy sets this screen saver setting, so the Screen saver dialog does not change it.",
+        "Toto nastavení spořiče obrazovky určuje zásada, takže ho dialog Spořič obrazovky nezmění.",
+    ),
+    (
+        "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {} min or less, and 'On resume, display logon screen' turned on.",
+        "Toto nastavení spořiče obrazovky určuje zásada, takže ho dialog Spořič obrazovky nezmění. Požádejte IT, aby zásadu změnilo: libovolný spořič, čekání {} min nebo méně a zapnutá volba, která po obnovení zobrazí přihlašovací obrazovku.",
+    ),
+    (
+        "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy so that the screen locks after the longest time that IT allows, or less.",
+        "Toto nastavení spořiče obrazovky určuje zásada, takže ho dialog Spořič obrazovky nezmění. Požádejte IT, aby zásadu změnilo tak, aby se obrazovka zamkla nejpozději po nejdelší době, kterou IT povoluje.",
+    ),
+    (
+        "Only an administrator can read this value, and this app cannot install the computer-wide task here. Ask IT to run the client as a SYSTEM scheduled task or as an administrator.",
+        "Tuto hodnotu přečte jen správce a tato aplikace tu nemůže nainstalovat úlohu pro celý počítač. Požádejte IT, aby klienta spouštělo jako úlohu SYSTEM nebo jako správce.",
+    ),
+    (
+        "This client cannot read whether a password is set, so the value stays unknown. Tell IT: a rule that requires it cannot pass.",
+        "Tento klient neumí zjistit, zda je heslo nastavené, takže hodnota zůstane neznámá. Řekněte to IT: pravidlo, které ji vyžaduje, nelze splnit.",
     ),
     (
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {} min or less. Turn on 'On resume, display logon screen'. Select OK.",

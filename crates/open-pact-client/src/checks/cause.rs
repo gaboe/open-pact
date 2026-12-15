@@ -25,8 +25,12 @@ pub enum Cause {
     SaverNeverStarts,
     /// Windows screen lock: the screen saver starts after `secs`.
     SaverWait { secs: u64 },
-    /// Windows screen lock: the screen saver program is not on the disk.
+    /// Windows screen lock: Windows cannot open the screen saver program (it is not on the disk, or
+    /// the check cannot reach it).
     SaverFileMissing,
+    /// Windows screen lock: a policy sets the screen saver setting that decides, so the Screen
+    /// saver dialog of the user does not change it.
+    SaverByPolicy,
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -66,7 +70,10 @@ impl fmt::Display for Cause {
                 write!(f, "The screen saver starts after {}.", span(*secs))
             }
             Cause::SaverFileMissing => f.write_str(
-                "The screen saver program is missing, so no screen saver starts.",
+                "Windows cannot open the screen saver program, so no screen saver starts.",
+            ),
+            Cause::SaverByPolicy => f.write_str(
+                "A policy sets this screen saver setting, so the Screen saver dialog does not change it.",
             ),
             Cause::Other => Ok(()),
         }
@@ -86,6 +93,7 @@ impl Cause {
             Cause::SaverNeverStarts,
             Cause::SaverWait { secs: 1200 },
             Cause::SaverFileMissing,
+            Cause::SaverByPolicy,
             Cause::Other,
         ]
     }
@@ -123,7 +131,8 @@ mod tests {
             Cause::SaverNeverStarts => 5,
             Cause::SaverWait { .. } => 6,
             Cause::SaverFileMissing => 7,
-            Cause::Other => 8,
+            Cause::SaverByPolicy => 8,
+            Cause::Other => 9,
         }
     }
 
@@ -132,7 +141,7 @@ mod tests {
         let places: Vec<usize> = Cause::examples().iter().map(place).collect();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 9);
+        assert_eq!(places.len(), 10);
     }
 
     #[test]

@@ -140,13 +140,18 @@ pub(super) fn start() -> Running {
 
 fn worker(sender: &mpsc::Sender<Message>) {
     let _apartment = com::Apartment::enter(com::Kind::Multi);
-    let (ctx, context_errors) = context();
+    let (ctx, context_errors, admin_read) = context();
     let context_sent = Message::Section {
         name: "context",
         output: Output {
             // Whether this run had the administrator right: the checks that it gates say so when
-            // they have no value.
-            pairs: vec![("admin", String::from(if ctx.admin { "1" } else { "0" }))],
+            // they have no value. A token that cannot be read says nothing, so no check claims
+            // that it ran without the right.
+            pairs: if admin_read {
+                vec![("admin", String::from(if ctx.admin { "1" } else { "0" }))]
+            } else {
+                Vec::new()
+            },
             errors: context_errors,
         },
         elapsed: Duration::ZERO,
@@ -172,8 +177,9 @@ fn worker(sender: &mpsc::Sender<Message>) {
     sender.send(Message::Done).ok();
 }
 
-/// Who runs the check and where. A token that cannot be read counts as a standard user.
-fn context() -> (Ctx, Vec<String>) {
+/// Who runs the check and where, and whether the administrator right could be read at all. A token
+/// that cannot be read counts as a standard user for the checks, and says nothing in the batch.
+fn context() -> (Ctx, Vec<String>, bool) {
     let mut errors = Vec::new();
     let mut flag = |what: &str, answer: Result<bool, ReadError>| {
         answer.unwrap_or_else(|error| {
@@ -181,7 +187,9 @@ fn context() -> (Ctx, Vec<String>) {
             false
         })
     };
-    let admin = flag("administrator", token::is_administrator());
+    let administrator = token::is_administrator();
+    let admin_read = administrator.is_ok();
+    let admin = flag("administrator", administrator);
     let system = flag("SYSTEM", token::is_system());
     let ctx = Ctx {
         admin,
@@ -195,7 +203,7 @@ fn context() -> (Ctx, Vec<String>) {
             .unwrap_or_default(),
         defender: OnceCell::new(),
     };
-    (ctx, errors)
+    (ctx, errors, admin_read)
 }
 
 impl Running {

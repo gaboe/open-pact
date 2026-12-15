@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use crate::device_config::DeviceConfig;
 
 pub use cause::{Cause, Pane};
-pub use hints::{Fix, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring};
+pub use hints::{
+    Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring,
+};
 #[cfg(target_os = "macos")]
 pub use {
     buckets::Lock,
@@ -150,6 +152,7 @@ impl From<ControlValue> for Reading {
 
 /// What one run of the checks found: the values, which are signed, and apart from them the causes,
 /// which are not. `causes` holds only the controls that have at least one cause.
+#[derive(Default)]
 pub(crate) struct Found {
     pub(crate) results: BTreeMap<String, ControlValue>,
     pub(crate) causes: BTreeMap<String, Vec<Cause>>,

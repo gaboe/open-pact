@@ -3347,6 +3347,17 @@ mod cause_words_tests {
                 texts.extend(fix.map(|fix| fix.steps.into_owned()));
             }
         }
+        texts.push(open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS.to_owned());
+        texts.extend(
+            open_pact_client::fix_hint_for_rule_requiring(
+                "builtin:password_set@1",
+                "password_set",
+                "unknown",
+                Os::Windows,
+                None,
+            )
+            .map(String::from),
+        );
         texts
     }
 

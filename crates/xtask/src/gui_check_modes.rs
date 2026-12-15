@@ -84,6 +84,11 @@ const CASES: &[Case] = &[
         langs: &["cs", "en"],
     },
     Case {
+        script: "why_nobutton",
+        sample: Some("why-nobutton"),
+        langs: &["cs", "en"],
+    },
+    Case {
         script: "rules_explain",
         sample: None,
         langs: &["cs", "en"],
@@ -305,13 +310,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_116_distinct_runs() {
+    fn test_full_matrix_has_124_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 116);
+        assert_eq!(runs.len(), 124);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 116);
+        assert_eq!(unique.len(), 124);
     }
 
     #[test]
@@ -371,8 +376,8 @@ mod tests {
             .iter()
             .filter(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE").is_some())
             .collect();
-        // lock_hint (cs: 4), fix_buttons (en, cs: 8), and the three why_ scripts (en, cs: 24).
-        assert_eq!(with_sample.len(), 4 + 8 + 24);
+        // lock_hint (cs: 4), fix_buttons (en, cs: 8), and the four why_ scripts (en, cs: 32).
+        assert_eq!(with_sample.len(), 4 + 8 + 32);
         assert!(with_sample.iter().all(|run| {
             run.name.starts_with("lock_hint/")
                 || run.name.starts_with("fix_buttons/")

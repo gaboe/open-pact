@@ -618,7 +618,8 @@ fn parse_screen_savers(data: &str) -> &'static str {
 
 /// The weakest screen saver lock of the users in `data`, and the facts that decide it: those of
 /// the user whose saver is the weakest. A saver whose program is missing locks nothing, and one
-/// that cannot be judged makes the whole answer unknown, with no cause.
+/// that cannot be judged makes the whole answer unknown, with no cause. A record has an optional
+/// fifth field: the letters of the settings that a policy set (see `registry_sections.rs`).
 fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
     if data.is_empty() {
         return (Lock::Unknown, Vec::new());
@@ -627,13 +628,19 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
     let mut causes = Vec::new();
     for user in data.split(';') {
         let fields: Vec<_> = user.split('|').collect();
-        let [active, secure, timeout, executable] = fields.as_slice() else {
-            return (Lock::Unknown, Vec::new());
+        let (active, secure, timeout, executable, policy) = match fields.as_slice() {
+            [active, secure, timeout, executable] => (active, secure, timeout, executable, &""),
+            [active, secure, timeout, executable, policy] => {
+                (active, secure, timeout, executable, policy)
+            }
+            _ => return (Lock::Unknown, Vec::new()),
         };
-        let (lock, user_causes) = match (*active, *executable) {
+        let (lock, mut user_causes) = match (*active, *executable) {
             ("!", _) => (Lock::Unknown, Vec::new()),
-            // Windows starts no saver without an active flag or a saver program, so nothing locks.
-            ("", _) | (_, "none") => (Lock::None, vec![Cause::SaverNone]),
+            // Windows starts no saver without a saver program, so nothing locks.
+            (_, "none") => (Lock::None, vec![Cause::SaverNone]),
+            // Nor without an active flag: a missing flag is a saver that is off.
+            ("", _) => (Lock::None, vec![Cause::SaverOff]),
             _ => {
                 let lock = screen_saver_lock(Some(active), Some(secure), Some(timeout));
                 match (lock, *executable) {
@@ -648,6 +655,15 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
         if lock == Lock::Unknown {
             return (Lock::Unknown, Vec::new());
         }
+        // The user cannot change the setting that decides when a policy set it: the card then
+        // sends the user to IT, not to the dialog.
+        if user_causes
+            .iter()
+            .filter_map(decided_by)
+            .any(|letter| policy.contains(letter))
+        {
+            user_causes.insert(0, Cause::SaverByPolicy);
+        }
         let combined = weakest.weaker(lock);
         if combined == lock && combined != weakest {
             causes = user_causes;
@@ -655,6 +671,18 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
         weakest = combined;
     }
     (weakest, causes)
+}
+
+/// The letter of the setting that decides a cause: Active, Secure, Timeout or Executable. A setting
+/// that is empty or missing is never a policy value, so `SaverNone` has none.
+fn decided_by(cause: &Cause) -> Option<char> {
+    match cause {
+        Cause::SaverOff => Some('a'),
+        Cause::SaverNotSecure => Some('s'),
+        Cause::SaverNeverStarts | Cause::SaverWait { .. } => Some('t'),
+        Cause::SaverFileMissing => Some('e'),
+        _ => None,
+    }
 }
 
 /// Why a readable screen saver gives `lock`: the setting that decides.
@@ -1806,6 +1834,70 @@ mod cause_tests {
         assert_eq!(
             lock_of("0", "1|1|300|missing"),
             ("none", vec![Cause::SaverFileMissing])
+        );
+    }
+
+    #[test]
+    fn a_missing_active_flag_with_a_saver_program_is_a_saver_that_is_off() {
+        assert_eq!(
+            lock_of("0", "|1|300|valid"),
+            ("none", vec![Cause::SaverOff])
+        );
+    }
+
+    #[test]
+    fn a_setting_that_a_policy_set_sends_the_owner_to_it_only_when_it_decides() {
+        // The letters of the fifth field: Active, Secure, Timeout, Executable.
+        for (savers, value, causes) in [
+            (
+                "1|1|1200|valid|t",
+                "gt_15min",
+                vec![Cause::SaverByPolicy, Cause::SaverWait { secs: 1200 }],
+            ),
+            (
+                "0|1|300|valid|a",
+                "none",
+                vec![Cause::SaverByPolicy, Cause::SaverOff],
+            ),
+            (
+                "1|0|300|valid|s",
+                "none",
+                vec![Cause::SaverByPolicy, Cause::SaverNotSecure],
+            ),
+            (
+                "1|1|0|valid|t",
+                "none",
+                vec![Cause::SaverByPolicy, Cause::SaverNeverStarts],
+            ),
+            (
+                "1|1|300|missing|e",
+                "none",
+                vec![Cause::SaverByPolicy, Cause::SaverFileMissing],
+            ),
+            // A policy value that does not decide changes nothing: the wait is the user's own.
+            (
+                "1|1|1200|valid|ase",
+                "gt_15min",
+                vec![Cause::SaverWait { secs: 1200 }],
+            ),
+            // The record of the user whose saver is the weakest gives the flags.
+            (
+                "1|1|1200|valid|t;1|1|300|valid",
+                "gt_15min",
+                vec![Cause::SaverByPolicy, Cause::SaverWait { secs: 1200 }],
+            ),
+            (
+                "1|1|1200|valid;1|1|300|valid|t",
+                "gt_15min",
+                vec![Cause::SaverWait { secs: 1200 }],
+            ),
+        ] {
+            assert_eq!(lock_of("0", savers), (value, causes), "{savers}");
+        }
+        assert_eq!(
+            lock_of("0", "1|1|300|valid|t|x"),
+            ("unknown", Vec::new()),
+            "a record with too many fields is unreadable"
         );
     }
 

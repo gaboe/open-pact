@@ -5061,20 +5061,13 @@ pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
 /// What the SYSTEM job measured at its last check, from the same state folder: the value of each
 /// control, and the causes behind the values that fail. Both are empty when the state cannot be
 /// read or the job has not recorded a check yet; a state of an older client has no causes.
-pub(crate) fn read_system_job_results(home: &Home) -> SystemJobResults {
+pub(crate) fn read_system_job_results(home: &Home) -> crate::checks::Found {
     read_system_job_state(home)
-        .map(|seen| SystemJobResults {
-            values: seen.last_results.unwrap_or_default(),
+        .map(|seen| crate::checks::Found {
+            results: seen.last_results.unwrap_or_default(),
             causes: seen.last_causes.unwrap_or_default(),
         })
         .unwrap_or_default()
-}
-
-/// What the SYSTEM job found at its last check.
-#[derive(Default)]
-pub(crate) struct SystemJobResults {
-    pub(crate) values: BTreeMap<String, open_pact_core::ControlValue>,
-    pub(crate) causes: BTreeMap<String, Vec<crate::checks::Cause>>,
 }
 
 /// The facts of the job state that the account of the job may read.

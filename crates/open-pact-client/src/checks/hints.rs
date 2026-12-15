@@ -111,6 +111,18 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                     .map(|minutes| Cow::Owned(lock_policy_command(u64::from(minutes) * 60))),
             })
         }
+        ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(Fix {
+            steps: match lock_limit_minutes(required) {
+                Some(minutes) => Cow::Owned(format!(
+                    "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {minutes} min or less, and 'On resume, display logon screen' turned on."
+                )),
+                None => Cow::Borrowed(
+                    "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy so that the screen locks after the longest time that IT allows, or less.",
+                ),
+            },
+            pane: None,
+            command: None,
+        }),
         (
             "screen_lock",
             Os::Windows,
@@ -144,6 +156,10 @@ fn windows_saver_steps(required: Option<&Accepted>) -> Cow<'static, str> {
 /// The steps for a value that only an administrator can read. An app that builds the Background
 /// task button names it with the same text.
 pub const NEEDS_ADMIN_STEPS: &str = "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.";
+
+/// The steps for a value that only an administrator can read, where the app has no button that
+/// installs the computer-wide task: the owner asks IT.
+pub const NEEDS_ADMIN_ASK_IT_STEPS: &str = "Only an administrator can read this value, and this app cannot install the computer-wide task here. Ask IT to run the client as a SYSTEM scheduled task or as an administrator.";
 
 /// The longest screen lock time, in whole minutes, that the requirement accepts: a maximum of
 /// `screen_lock@2`, or the largest bucket of `screen_lock@1`. `None` when it names no time.
@@ -214,6 +230,10 @@ fn fix_hint_version(
 /// has the general text.
 fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
     match (check, os) {
+        // The built-in check of the client reads no password, so running it again changes nothing.
+        ("password_set", _) => Some(
+            "This client cannot read whether a password is set, so the value stays unknown. Tell IT: a rule that requires it cannot pass.",
+        ),
         ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
         ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
         (
@@ -666,6 +686,24 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_sets_the_saver_sends_the_owner_to_it_and_not_to_the_dialog() {
+        let required = max(5);
+        // The cause that comes first decides, so the policy cause wins over the setting it names.
+        let fix = windows_fix(
+            Some(&required),
+            "gt_15min",
+            &[Cause::SaverByPolicy, Cause::SaverWait { secs: 1200 }],
+        )
+        .unwrap();
+        assert_eq!(fix.pane, None);
+        assert_eq!(fix.command, None);
+        assert!(fix.steps.contains("Ask IT"), "{}", fix.steps);
+        assert!(fix.steps.contains("5 min or less"), "{}", fix.steps);
+        let unlimited = windows_fix(None, "gt_15min", &[Cause::SaverByPolicy]).unwrap();
+        assert!(unlimited.steps.contains("Ask IT"), "{}", unlimited.steps);
+    }
+
+    #[test]
     fn the_limit_of_version_one_is_its_largest_accepted_bucket() {
         let values = Accepted::Values(open_pact_core::AcceptedValues(
             ["le_5min".to_owned(), "le_15min".to_owned()].into(),
@@ -757,6 +795,10 @@ mod tests {
         };
         assert!(steps("antimalware_full_scan_age_days", Os::Windows).contains("full scan"));
         assert!(steps("os_patch_age_days", Os::Linux).contains("apt upgrade"));
+        // The built-in password check reads nothing, so asking for a rerun would be wrong.
+        for os in [Os::Windows, Os::Macos, Os::Linux] {
+            assert!(steps("password_set", os).contains("cannot read whether a password is set"));
+        }
         // Another control keeps the general text.
         assert!(steps("firewall", Os::Linux).contains("could not read the setting"));
         assert!(steps("os_patch_age_days", Os::Macos).contains("could not read the setting"));

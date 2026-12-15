@@ -390,9 +390,12 @@ pub struct Device<'a> {
     /// The manifest the app holds, whether or not the status confirms it. It tells the rule
     /// version for the breakdown only; it never judges an item.
     pub held: Option<&'a Manifest>,
-    /// The status, when the SYSTEM job is the newest source of the results that the screen lists.
-    /// A claim value that equals the job's value then takes the causes that the job found.
+    /// The status, when the SYSTEM job is the measurement that the screen lists. Its values, its
+    /// time and its causes are then the device's values, whatever an older claim or check holds.
     pub job: Option<&'a ScheduleEvidence>,
+    /// The Background task button of this app installs the computer-wide SYSTEM task: the SYSTEM
+    /// route of `job_install_with`. Only then can a card ask for it.
+    pub system_route: bool,
 }
 
 pub use crate::words::{LockFirst, LockFix, LockSource};
@@ -811,6 +814,7 @@ impl<'a> Device<'a> {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         }
     }
 
@@ -831,22 +835,21 @@ impl<'a> Device<'a> {
             return None;
         }
         let os = self.os()?;
-        let control = self
+        // The rule version only picks the words, so the manifest that the app holds is enough. The
+        // requirement that the steps name is the one of the manifest that the status confirms.
+        let rule = self
             .manifest
             .or(self.held)
-            .and_then(|manifest| manifest.body().control(id));
-        let rule = control.map_or_else(
-            || format!("builtin:{id}@1"),
-            |control| control.check.clone(),
-        );
-        open_pact_client::fix_for_rule(
-            &rule,
-            id,
-            &value.to_string(),
-            os,
-            control.and_then(|control| control.required.get(&os)),
-            causes,
-        )
+            .and_then(|manifest| manifest.body().control(id))
+            .map_or_else(
+                || format!("builtin:{id}@1"),
+                |control| control.check.clone(),
+            );
+        let required = self
+            .manifest
+            .and_then(|manifest| manifest.body().control(id))
+            .and_then(|control| control.required.get(&os));
+        open_pact_client::fix_for_rule(&rule, id, &value.to_string(), os, required, causes)
     }
 
     /// The line about the measured screen lock under the item of `id`. Only `screen_lock@2` has
@@ -966,24 +969,26 @@ impl<'a> Device<'a> {
         Some(library_text(w, fix))
     }
 
-    /// The newest local value of `id` across the two sources. The claim log wins a tie. A source
+    /// The newest local value of `id` across the sources. The SYSTEM job wins when the screen lists
+    /// its measurement and it holds `id`. A check of the app wins a tie with the claim log. A source
     /// without the control leaves the other one.
     pub fn value(&self, id: &str) -> Option<DeviceValue> {
-        let from_claim = self.last_claim.and_then(|claim| {
-            let value = claim.results.get(id)?;
-            // The job sends a claim of its own run, so its value is the job's value: the causes of
-            // the job belong to it.
-            let causes = self
-                .job
-                .filter(|job| job.system_job_results.get(id) == Some(value))
-                .and_then(|job| job.system_job_causes.get(id))
-                .cloned()
-                .unwrap_or_default();
+        // The measurement of the SYSTEM job that the screen lists: the value, its time and its
+        // causes come from that one run, never from a claim or a check of another time.
+        let from_job = self.job.and_then(|job| {
             Some(DeviceValue {
-                value: value.clone(),
+                value: job.system_job_results.get(id)?.clone(),
+                at: parse_rfc3339(job.system_job_last_check.as_deref()?)?,
+                read_now: false,
+                causes: job.system_job_causes.get(id).cloned().unwrap_or_default(),
+            })
+        });
+        let from_claim = self.last_claim.and_then(|claim| {
+            Some(DeviceValue {
+                value: claim.results.get(id)?.clone(),
                 at: parse_rfc3339(claim.sent_at.as_deref()?)?,
                 read_now: false,
-                causes,
+                causes: Vec::new(),
             })
         });
         let from_check = self.last_check.and_then(|check| {
@@ -995,10 +1000,11 @@ impl<'a> Device<'a> {
                 causes: control.causes.clone(),
             })
         });
-        let held = match (from_claim, from_check) {
-            (Some(claim), Some(check)) => Some(if check.at > claim.at { check } else { claim }),
+        // A check of the app wins a tie with the claim, as it does in `shown_check`.
+        let held = from_job.or_else(|| match (from_claim, from_check) {
+            (Some(claim), Some(check)) => Some(if check.at >= claim.at { check } else { claim }),
             (claim, check) => claim.or(check),
-        };
+        });
         // The app's own reading of the password length wins when it is newer than every result.
         let own = self
             .read_now
@@ -1368,15 +1374,25 @@ pub fn issue_view_on_device(
     // What the check found behind the value. A fixed item has nothing left to explain.
     let causes: &[Cause] = if fixed { &[] } else { &local.causes };
     let needs_admin = causes.contains(&Cause::NeedsAdmin);
+    // The button that installs the computer-wide task is the one action that gives a check the
+    // administrator right. Where the SYSTEM route does not allow it, no button and no text names
+    // it: the owner asks IT.
+    let admin_on_windows = needs_admin && device.os() == Some(Os::Windows);
+    let no_task_button = admin_on_windows && !device.system_route;
     // The text of the read that needs an administrator keeps the words of the Background task
     // button (see `name_task_button`).
     let task_text = needs_admin
+        && !no_task_button
         && matches!(
             issue.fix.as_deref(),
             Some(SYSTEM_TASK_HINT | SYSTEM_TASK_HINT_MACHINE)
         );
     let cause_fix = if raise.is_some() || task_text {
         None
+    } else if no_task_button {
+        Some(open_pact_client::Fix::from(std::borrow::Cow::Borrowed(
+            open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS,
+        )))
     } else {
         device.cause_fix(subject.id, &local.value, causes)
     };
@@ -1386,8 +1402,7 @@ pub fn issue_view_on_device(
         .filter(|sentence| !sentence.is_empty())
         .map(|sentence| library_text(w, &sentence))
         .collect();
-    let task_action =
-        (needs_admin && device.os() == Some(Os::Windows)).then_some(IssueAction::InstallJob);
+    let task_action = (admin_on_windows && device.system_route).then_some(IssueAction::InstallJob);
     IssueView {
         title: finding_name(w, subject.id),
         fix: if fixed {
@@ -2157,6 +2172,7 @@ mod tests {
                     fresh_length: None,
                     read_now: None,
                     job: None,
+                    system_route: false,
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -3530,6 +3546,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         view_on(w, &status.issues[0], &device)
     }
@@ -3609,6 +3626,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let view = view_on(&EN, &other, &device);
         assert_eq!(view.rows.expect("rows").lock_sum, None);
@@ -4037,6 +4055,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         assert_eq!(
             view_on(&EN, &status.issues[0], &device)
@@ -4082,6 +4101,7 @@ mod tests {
             fresh_length: Some(4),
             read_now: None,
             job: None,
+            system_route: false,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -4184,6 +4204,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -4207,6 +4228,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -4335,6 +4357,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let view = view_on(
             &EN,
@@ -4393,7 +4416,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_measurement_wins_and_the_claim_log_wins_a_tie() {
+    fn the_newest_measurement_wins_and_the_check_of_the_app_wins_a_tie() {
         let status = samples::report_current_state();
         let tie = check_of("2026-11-16T10:00:00Z", 6, false);
         let device = Device {
@@ -4402,7 +4425,11 @@ mod tests {
             ..Device::default()
         };
         let value = device.value("password_min_length").expect("a value");
-        assert_eq!(value.value, ControlValue::Integer(4), "the claim log wins");
+        assert_eq!(
+            value.value,
+            ControlValue::Integer(6),
+            "the check wins, as it does in the list"
+        );
         let newer = check_of("2026-11-16T14:30:00Z", 12, true);
         let device = Device {
             last_claim: status.last_claim.as_ref(),
@@ -4521,6 +4548,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -4557,6 +4585,7 @@ mod tests {
                 fresh_length: None,
                 read_now: None,
                 job: None,
+                system_route: false,
             };
             // What the gateway printed does not matter: the manifest says what is required.
             let issue = refused("screen_lock = none, one of unrelated required");
@@ -4608,6 +4637,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -4684,6 +4714,7 @@ mod tests {
                 fresh_length: None,
                 read_now: None,
                 job: None,
+                system_route: false,
             };
             view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
@@ -4707,6 +4738,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
             .rows
@@ -4734,6 +4766,7 @@ mod tests {
                 fresh_length: None,
                 read_now: None,
                 job: None,
+                system_route: false,
             };
             view_on(&EN, &issue, &device).rows.expect("rows")
         };
@@ -4796,6 +4829,7 @@ mod tests {
             fresh_length: None,
             read_now: None,
             job: None,
+            system_route: false,
         };
         let rows = view_on(&EN, &missing("password_min_length"), &device)
             .rows
@@ -5428,11 +5462,23 @@ mod tests {
     /// The first item of a Windows sample, worded for a device that holds `check` and the rules of
     /// the pictures. The device is the one of the sample: its claim names Windows.
     fn why_view(words: &Words, report: &Report, check: Option<&ClaimReport>) -> IssueView {
+        why_view_by(words, report, check, false)
+    }
+
+    /// `why_view` for an app whose Background task button does (`system_route`) or does not
+    /// install the SYSTEM task.
+    fn why_view_by(
+        words: &Words,
+        report: &Report,
+        check: Option<&ClaimReport>,
+        system_route: bool,
+    ) -> IssueView {
         let manifest = samples::manifest_why();
         let device = Device {
             last_claim: report.last_claim.as_ref(),
             last_check: check,
             manifest: Some(&manifest),
+            system_route,
             ..Device::default()
         };
         view_on(words, &report.issues[0], &device)
@@ -5478,7 +5524,7 @@ mod tests {
     fn a_value_that_needs_the_administrator_right_gets_the_pill_the_button_and_the_task_text() {
         let report = samples::report_why_admin();
         let check = samples::why_admin_check();
-        let view = why_view(&EN, &report, Some(&check));
+        let view = why_view_by(&EN, &report, Some(&check), true);
         assert!(view.needs_admin);
         assert_eq!(view.action, Some(IssueAction::InstallJob));
         assert_eq!(view.why.len(), 1);
@@ -5488,12 +5534,45 @@ mod tests {
             view.fix.as_deref(),
             Some(library_text(&EN, open_pact_client::NEEDS_ADMIN_STEPS).as_str())
         );
-        let czech = why_view(&CS, &report, Some(&check));
+        let czech = why_view_by(&CS, &report, Some(&check), true);
         assert_eq!(
             czech.why,
             vec![
                 "Tuto hodnotu může přečíst jen kontrola spuštěná jako správce. Tato kontrola běžela bez těchto práv."
             ]
+        );
+    }
+
+    #[test]
+    fn a_value_that_needs_the_administrator_gets_no_button_where_the_app_cannot_install_the_task() {
+        let report = samples::report_why_nobutton();
+        let check = samples::why_admin_check();
+        for words in [&EN, &CS] {
+            let view = why_view_by(words, &report, Some(&check), false);
+            assert!(view.needs_admin);
+            // The pill and the cause stay; the button that would install a task that cannot read
+            // the value does not, and no text names it.
+            assert_eq!(view.action, None);
+            assert_eq!(
+                view.fix.as_deref(),
+                Some(library_text(words, open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS).as_str())
+            );
+        }
+        let czech = why_view_by(&CS, &report, Some(&check), false);
+        assert!(
+            czech.fix.as_deref().is_some_and(|fix| fix.contains("IT")
+                && !fix.contains("Stiskněte")
+                && !fix.contains("{}")),
+            "{:?}",
+            czech.fix
+        );
+        // The task text of the status names the button, so it is no text for this card either.
+        let mut status_text = samples::report_why_nobutton();
+        status_text.issues[0].fix = Some(SYSTEM_TASK_HINT.into());
+        let view = why_view_by(&EN, &status_text, Some(&check), false);
+        assert_eq!(
+            view.fix.as_deref(),
+            Some(library_text(&EN, open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS).as_str())
         );
     }
 
@@ -5513,36 +5592,69 @@ mod tests {
     }
 
     #[test]
-    fn the_causes_of_the_job_belong_to_the_claim_value_that_equals_the_job_value() {
+    fn the_value_its_time_and_its_causes_come_from_the_one_measurement_the_list_shows() {
+        // The claim of 10:00 holds `none`. The SYSTEM job measured later.
         let report = samples::report_why_windows();
         let manifest = samples::manifest_why();
-        let mut schedule = samples::report_good().schedule;
-        schedule
-            .system_job_results
-            .insert("screen_lock".into(), ControlValue::from("none"));
-        schedule
-            .system_job_causes
-            .insert("screen_lock".into(), vec![Cause::SaverOff]);
+        let job_of = |value: ControlValue, cause: Option<Cause>| {
+            let mut schedule = samples::report_good().schedule;
+            schedule.system_job_last_check = Some("2026-11-16T11:00:00Z".into());
+            schedule
+                .system_job_results
+                .insert("screen_lock".into(), value);
+            if let Some(cause) = cause {
+                schedule
+                    .system_job_causes
+                    .insert("screen_lock".into(), vec![cause]);
+            }
+            schedule
+        };
+        // A policy locks after 20 min: the value, its time and its cause are the job's.
+        let policy = job_of(
+            ControlValue::Integer(20),
+            Some(Cause::LockPolicy { secs: 1200 }),
+        );
         let device = Device {
             last_claim: report.last_claim.as_ref(),
             manifest: Some(&manifest),
-            job: Some(&schedule),
+            job: Some(&policy),
             ..Device::default()
         };
+        let value = device.value("screen_lock").expect("a value");
+        assert_eq!(value.value, ControlValue::Integer(20));
+        assert_eq!(value.at, parse_rfc3339("2026-11-16T11:00:00Z").unwrap());
+        assert_eq!(value.causes, vec![Cause::LockPolicy { secs: 1200 }]);
         let view = view_on(&EN, &report.issues[0], &device);
-        assert_eq!(view.why, vec!["The screen saver is turned off."]);
-        // A job that measured another value than the claim holds explains nothing of this claim.
-        let mut other = samples::report_good().schedule;
-        other
-            .system_job_results
-            .insert("screen_lock".into(), ControlValue::from("le_15min"));
-        other
-            .system_job_causes
-            .insert("screen_lock".into(), vec![Cause::SaverOff]);
+        assert_eq!(
+            view.why,
+            vec!["A policy locks this computer after 20 min. The screen saver does not count."]
+        );
+        // The job measured the same value as the claim: its cause belongs to that value.
+        let off = job_of(ControlValue::from("none"), Some(Cause::SaverOff));
         let device = Device {
-            job: Some(&other),
+            last_claim: report.last_claim.as_ref(),
+            manifest: Some(&manifest),
+            job: Some(&off),
+            ..Device::default()
+        };
+        let value = device.value("screen_lock").expect("a value");
+        assert_eq!(value.causes, vec![Cause::SaverOff]);
+        assert_eq!(value.at, parse_rfc3339("2026-11-16T11:00:00Z").unwrap());
+        // A job that the screen does not list gives no cause to the value of the claim.
+        let device = Device {
+            job: None,
             ..device
         };
-        assert!(view_on(&EN, &report.issues[0], &device).why.is_empty());
+        assert!(device.value("screen_lock").unwrap().causes.is_empty());
+        // A job without the control leaves the claim value as it was.
+        let mut empty = job_of(ControlValue::from("none"), None);
+        empty.system_job_results.clear();
+        let device = Device {
+            job: Some(&empty),
+            ..device
+        };
+        let value = device.value("screen_lock").expect("the claim value");
+        assert_eq!(value.value, ControlValue::from("none"));
+        assert!(value.causes.is_empty());
     }
 }

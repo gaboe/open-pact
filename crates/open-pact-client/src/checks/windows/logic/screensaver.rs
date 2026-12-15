@@ -8,9 +8,14 @@ pub(crate) enum Probe {
     NotFile,
 }
 
-/// The value of a screen saver setting: the policy key wins over the user's own key.
-pub(crate) fn effective(policy: String, local: impl FnOnce() -> String) -> String {
-    if policy.is_empty() { local() } else { policy }
+/// The value of a screen saver setting, and whether a policy set it: the policy key wins over the
+/// user's own key.
+pub(crate) fn effective(policy: String, local: impl FnOnce() -> String) -> (String, bool) {
+    if policy.is_empty() {
+        (local(), false)
+    } else {
+        (policy, true)
+    }
 }
 
 /// The record. `windir` is `%windir%`. A path that .NET refuses (`Path.GetExtension` throws on
@@ -194,7 +199,13 @@ mod tests {
     #[test]
     fn the_policy_wins_over_the_local_value() {
         // windows_fix_tests.ps1, case 3.
-        assert_eq!(effective("0".into(), || unreachable!("policy is set")), "0");
-        assert_eq!(effective(String::new(), || "1".into()), "1");
+        assert_eq!(
+            effective("0".into(), || unreachable!("policy is set")),
+            ("0".to_owned(), true)
+        );
+        assert_eq!(
+            effective(String::new(), || "1".into()),
+            ("1".to_owned(), false)
+        );
     }
 }

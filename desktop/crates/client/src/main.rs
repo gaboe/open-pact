@@ -2752,6 +2752,7 @@ impl AppView {
         let shown = status_view::shown_check(status, self.last_check.as_ref(), None);
         Device {
             job: shown.job_results.then_some(&status.schedule),
+            system_route: self.system_route,
             lock: self.lock.value.as_ref(),
             fresh_length: self.policy_length,
             read_now: self.policy_read_now,

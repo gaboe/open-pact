@@ -140,16 +140,21 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     find_in(tool_path(), name)
 }
 
-/// A child process with the tool PATH and, on Windows, no console window.
-pub fn command(program: &Path) -> Command {
-    let path = tool_path();
-    let resolved = match program.to_str() {
+/// The program that a command starts: a bare name is looked up in `path`, a path with folders is
+/// started as it is.
+fn resolve_program(path: &OsStr, program: &Path) -> PathBuf {
+    match program.to_str() {
         Some(name) if program.components().count() == 1 => {
             find_in(path, name).unwrap_or_else(|| program.to_path_buf())
         }
         _ => program.to_path_buf(),
-    };
-    let mut command = Command::new(resolved);
+    }
+}
+
+/// A child process with the tool PATH and, on Windows, no console window.
+pub fn command(program: &Path) -> Command {
+    let path = tool_path();
+    let mut command = Command::new(resolve_program(path, program));
     command.env("PATH", path);
     #[cfg(windows)]
     {
@@ -185,18 +190,33 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The program and the arguments that open `pane` on this system. `None` when this system has no
-/// such page. This table is the only place that maps a page to a command: the app starts nothing
+/// The program and the arguments that open `pane`, with `system_folder` as the folder of the
+/// system programs. The program is a full path: a bare name would start the first file of that name
+/// on `PATH`. This table is the only place that maps a page to a command: the app starts nothing
 /// that a result, a file or a cause carries.
 #[cfg(feature = "client")]
-pub fn pane_launch(
+pub fn pane_launch_in(
     pane: open_pact_client::Pane,
-) -> Option<(&'static str, &'static [&'static str])> {
+    system_folder: &Path,
+) -> (PathBuf, &'static [&'static str]) {
     match pane {
         // The classic screen saver dialog. It reads the same keys as the check.
-        open_pact_client::Pane::WindowsScreenSaver if cfg!(windows) => {
-            Some(("control.exe", &["desk.cpl,,@screensaver"]))
-        }
+        open_pact_client::Pane::WindowsScreenSaver => (
+            system_folder.join("control.exe"),
+            &["desk.cpl,,@screensaver"],
+        ),
+    }
+}
+
+/// `pane_launch_in` with the system folder that Windows names. `None` when this system has no
+/// such page.
+#[cfg(feature = "client")]
+pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, &'static [&'static str])> {
+    match pane {
+        open_pact_client::Pane::WindowsScreenSaver if cfg!(windows) => Some(pane_launch_in(
+            pane,
+            &open_pact_client::machine::system_folder(),
+        )),
         open_pact_client::Pane::WindowsScreenSaver => None,
     }
 }
@@ -206,13 +226,13 @@ pub fn pane_launch(
 pub fn open_pane(pane: open_pact_client::Pane) -> Result<(), String> {
     let (program, args) =
         pane_launch(pane).ok_or_else(|| "this page does not exist on this system".to_owned())?;
-    let mut child = command(Path::new(program))
+    let mut child = command(&program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
+        .map_err(|e| format!("{}: {e}", program.display()))?;
     // Reap the child; the exit status of a settings program says nothing about the page.
     std::thread::spawn(move || {
         child.wait().ok();
@@ -892,6 +912,32 @@ pub fn command_error(log: &CommandLog) -> String {
         log.stderr.trim().into()
     } else {
         format!("Command exited {:?}: {}", log.exit, log.stdout.trim())
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod pane_tests {
+    use super::*;
+    use open_pact_client::Pane;
+
+    /// Two folders hold a `control.exe`, and the one that `PATH` names first is not the system's.
+    #[test]
+    fn a_pane_starts_the_system_program_and_never_the_first_one_on_path() {
+        let system = tempfile::tempdir().unwrap();
+        let planted = tempfile::tempdir().unwrap();
+        for folder in [&system, &planted] {
+            std::fs::write(folder.path().join("control.exe"), "").unwrap();
+        }
+        let path = std::env::join_paths([planted.path(), system.path()]).unwrap();
+        // The bare name finds the planted file: this is what the pane must not do.
+        assert_eq!(
+            resolve_program(&path, Path::new("control.exe")),
+            planted.path().join("control.exe")
+        );
+        let (program, args) = pane_launch_in(Pane::WindowsScreenSaver, system.path());
+        assert_eq!(program, system.path().join("control.exe"));
+        assert_eq!(args, ["desk.cpl,,@screensaver"]);
+        assert_eq!(resolve_program(&path, &program), program);
     }
 }
 

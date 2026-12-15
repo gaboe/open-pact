@@ -611,10 +611,27 @@ pub fn why_policy_check() -> ClaimReport {
 }
 
 /// A Windows process auditing that is unknown because the app ran without the administrator right.
+/// The owner chose the SYSTEM task and it is not installed: the card offers the button that
+/// installs it.
 pub fn report_why_admin() -> Report {
-    why_report(
+    let mut report = why_report(
         "process_audit = unknown, on required",
         open_pact_client::NEEDS_ADMIN_STEPS,
+        "process_audit",
+        ControlValue::from("unknown"),
+    );
+    report.schedule.system_job = true;
+    report.schedule.job_status = Some(JobStatus::Missing);
+    report.schedule.machine_client = Some(open_pact_client::machine::MachineState::Current);
+    report
+}
+
+/// The same value on a computer where the app cannot install the SYSTEM task (the owner chose a
+/// task of the user): the card has no button and tells the owner to ask IT.
+pub fn report_why_nobutton() -> Report {
+    why_report(
+        "process_audit = unknown, on required",
+        open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS,
         "process_audit",
         ControlValue::from("unknown"),
     )

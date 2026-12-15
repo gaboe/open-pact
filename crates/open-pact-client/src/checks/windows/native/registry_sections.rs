@@ -59,20 +59,33 @@ fn screen_savers(ctx: &Ctx) -> Result<String, ReadError> {
 
 /// `UserScreenSaver` of windows.ps1 for the user of `root`.
 fn screen_saver(root: &Root, windir: &str, system: bool) -> Result<String, ReadError> {
-    let setting = |name: &str| {
-        screensaver::effective(registry::policy_value(root, DESKTOP_POLICY, name), || {
-            registry::reg_value(root, DESKTOP, name)
-        })
+    // The letters of the settings that a policy set: Active, Secure, Timeout, Executable. A policy
+    // value wins over the key of the user, and the check keeps which one decided.
+    let mut policy = String::new();
+    let mut setting = |name: &str, letter: char| {
+        let (value, by_policy) =
+            screensaver::effective(registry::policy_value(root, DESKTOP_POLICY, name), || {
+                registry::reg_value(root, DESKTOP, name)
+            });
+        if by_policy {
+            policy.push(letter);
+        }
+        value
     };
-    screensaver::record(
-        &setting("ScreenSaveActive"),
-        &setting("ScreenSaverIsSecure"),
-        &setting("ScreenSaveTimeOut"),
-        &setting("SCRNSAVE.EXE"),
-        windir,
-        |path| probe_file(path, system),
-    )
-    .map_err(ReadError::Invalid)
+    let active = setting("ScreenSaveActive", 'a');
+    let secure = setting("ScreenSaverIsSecure", 's');
+    let timeout = setting("ScreenSaveTimeOut", 't');
+    let executable = setting("SCRNSAVE.EXE", 'e');
+    let mut record = screensaver::record(&active, &secure, &timeout, &executable, windir, |path| {
+        probe_file(path, system)
+    })
+    .map_err(ReadError::Invalid)?;
+    // A fifth field only when a policy decided something, so a record without one reads as before.
+    if !policy.is_empty() {
+        record.push('|');
+        record.push_str(&policy);
+    }
+    Ok(record)
 }
 
 /// `Test-Path -PathType Leaf`. The user chooses the path, so the probe goes through
