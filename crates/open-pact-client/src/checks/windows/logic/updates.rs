@@ -716,7 +716,7 @@ mod tests {
         })
     }
 
-    /// A 26H2 device of 2026-12-16 (CurrentBuild 26300, UBR 5200), as DISM listed its rollups.
+    /// A fictional 26H2 package list between the download and the restart. 26100.1742 is the base package every 24H2-based install keeps as Staged.
     /// `running` is the state of 5200; 5300 is the newer update that waits to install.
     fn rollups_between_download_and_restart(running: i32) -> Vec<Package> {
         let rollup = |version: &str, state: i32, installed: Option<Stamp>| Package {
