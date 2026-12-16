@@ -76,12 +76,23 @@ impl Invocation {
 /// never starts a program from `PATH`. Off Windows the folder is the default one, so the text is
 /// the same in every test.
 pub fn windows_system_program(relative: &str) -> String {
+    windows_program_in(&windows_system_folder(), relative)
+}
+
+/// The Windows system folder of this machine, as text.
+pub fn windows_system_folder() -> String {
     #[cfg(feature = "client")]
     let folder = open_pact_client::machine::system_folder()
         .to_string_lossy()
         .into_owned();
     #[cfg(not(feature = "client"))]
     let folder = system_folder_text();
+    folder
+}
+
+/// A program at `relative` below `folder`, by its full path. Tests pass a fixed folder here, so
+/// their expected text does not depend on the folder of the runner.
+pub fn windows_program_in(folder: &str, relative: &str) -> String {
     // Windows paths, whatever the host: a plain join would put a `/` into the path on a Mac.
     format!("{}\\{relative}", folder.trim_end_matches(['\\', '/']))
 }

@@ -8,8 +8,8 @@ use crate::ownership::{
     ELEVATED_NO_EXIT_CODE, ELEVATED_NOT_STARTED, elevated_wait_line, powershell_literal,
 };
 use crate::update::{
-    CAUSE_UAC_CANCELLED_TASK, Invocation, Platform, shell_invocation, windows_powershell,
-    windows_system_program,
+    CAUSE_UAC_CANCELLED_TASK, Invocation, Platform, shell_invocation, windows_program_in,
+    windows_system_folder,
 };
 use crate::{CommandLog, End, Runner};
 use open_pact_client::{FixCommand, FixRun, Step, Tool};
@@ -46,7 +46,7 @@ fn windows_file(tool: Tool) -> Option<&'static str> {
 
 /// The PowerShell script that runs `steps` in order. A step that ends with a code other than 0
 /// ends the script with that code. The script ends with 0 when every step passed.
-fn windows_script(steps: &[Step]) -> Result<String, String> {
+fn windows_script(folder: &str, steps: &[Step]) -> Result<String, String> {
     let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
     for step in steps {
         let Some(file) = windows_file(step.tool) else {
@@ -54,7 +54,7 @@ fn windows_script(steps: &[Step]) -> Result<String, String> {
         };
         script.push_str(&format!(
             "& {}",
-            powershell_literal(&windows_system_program(file))
+            powershell_literal(&windows_program_in(folder, file))
         ));
         for arg in &step.args {
             script.push(' ');
@@ -71,6 +71,11 @@ fn windows_script(steps: &[Step]) -> Result<String, String> {
 /// command line. The wrapper waits for it and ends with its exit code. A command that the app does
 /// not run itself, or no command, gives an error.
 pub fn elevated_fix(commands: &[FixCommand]) -> Result<Invocation, String> {
+    elevated_fix_in(&windows_system_folder(), commands)
+}
+
+/// `elevated_fix` with the Windows system folder given, so a test can fix it.
+fn elevated_fix_in(folder: &str, commands: &[FixCommand]) -> Result<Invocation, String> {
     if commands.is_empty() {
         return Err("There is no command to run.".to_owned());
     }
@@ -83,12 +88,13 @@ pub fn elevated_fix(commands: &[FixCommand]) -> Result<Invocation, String> {
         );
     }
     let steps: Vec<Step> = commands.iter().flat_map(FixCommand::steps).collect();
-    let script = windows_script(&steps)?;
+    let script = windows_script(folder, &steps)?;
     let arguments = format!(
         "'-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({}))",
         powershell_literal(&script)
     );
-    let line = elevated_wait_line(&powershell_literal(&windows_powershell()), &arguments);
+    let powershell = windows_program_in(folder, r"WindowsPowerShell\v1.0\powershell.exe");
+    let line = elevated_wait_line(&powershell_literal(&powershell), &arguments);
     Ok(shell_invocation(Platform::Windows, &line))
 }
 
@@ -148,9 +154,13 @@ fn run_call(runner: &Runner, program: &Path, args: &[String], wait: Duration) ->
 mod tests {
     use super::*;
 
+    /// The Windows system folder that the tests pass, so their expected text is the same on every
+    /// machine.
+    const SYSTEM: &str = r"C:\Windows\System32";
+
     fn script_of(commands: &[FixCommand]) -> String {
         let steps: Vec<Step> = commands.iter().flat_map(FixCommand::steps).collect();
-        windows_script(&steps).unwrap()
+        windows_script(SYSTEM, &steps).unwrap()
     }
 
     fn log(exit: Option<i32>, stderr: &str, end: End) -> CommandLog {
@@ -197,14 +207,17 @@ mod tests {
             FixCommand::SecureBootFirmware,
             FixCommand::Gatekeeper,
         ] {
-            assert!(windows_script(&command.steps()).is_err(), "{command:?}");
+            assert!(
+                windows_script(SYSTEM, &command.steps()).is_err(),
+                "{command:?}"
+            );
         }
     }
 
     #[test]
     fn the_wrapper_asks_for_one_administrator_prompt_and_waits_for_the_exit_code() {
-        let call = elevated_fix(&[FixCommand::ScriptBlockLogging]).unwrap();
-        assert_eq!(call.program, windows_powershell());
+        let call = elevated_fix_in(SYSTEM, &[FixCommand::ScriptBlockLogging]).unwrap();
+        assert_eq!(call.program, crate::update::windows_powershell());
         let line = call.args.last().unwrap();
         assert!(line.contains("$info.Verb = 'runas'; $info.UseShellExecute = $true"));
         assert!(
