@@ -136,6 +136,12 @@ Limits of this table:
 - `web_protection` gives the steps of one browser. When more browsers are off, the card names the first one.
 - `uptime_days` and `os_patch_age_days` have a cause for each value read, and the card shows it only for a failing item.
 
+## Run a fix command from a Windows card
+
+A Windows control card that shows a fix command can also run it. The command is a value of a closed list in the client library (`FixCommand`). The copy box shows its text, and the Run as administrator button runs those same values: no text from the manifest, the gateway or a result reaches the run. The button asks Windows for one administrator prompt for the whole card, even when the card shows two commands. The app starts Windows PowerShell and every system program by its full path, and runs the check again when the command ends. A closed prompt changes nothing and runs no check. A command that ends with an error code still runs the check, because a step before it may have changed the system, and the card says what the code was.
+
+The first version runs three commands: script block logging (`powershell_logging`), and the two audit commands of `process_audit`. Every other card keeps the copy box only. The audit control needs the administrator right to read, so on a device whose SYSTEM job measures, the check after the button runs through that job. The copy box stays on every card.
+
 ## Minimum client version
 
 The top-level `min_client = { version = "<major>.<minor>.<patch>", by = "<date>" }` of a manifest is not a control and the client measures nothing for it: the gateway compares the `client` of each claim with `version`, and the enforced manifest decides, so no owner consent is needed. Until `by` an older client gets the warning `client_version = <its version>, <version> or newer required, access ends in <time>`; from `by` on its claim is denied. `by` is one fixed date for all devices. Choose a date 7 days after the day you sign the manifest. The warning runs from the manifest change to `by`, so a device that reports late sees fewer days of it. Use a minimum that already reads the key, such as `0.12.0`, the first release that has it. A released client older than that cannot accept a manifest with this key, but the gateway still evaluates its claims. An older client refuses a manifest with this key (`unknown field min_client`) at `join` and `accept`, and keeps sending claims under the manifest it signed until `by`.

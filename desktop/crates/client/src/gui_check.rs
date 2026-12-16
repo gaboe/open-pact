@@ -110,6 +110,8 @@ fn gui_check() {
             "rules".to_owned()
         } else if stem.starts_with("menu-bar") {
             "menu-bar".to_owned()
+        } else if stem == "fix_run" {
+            "why-pslog".to_owned()
         } else if let Some(why) = stem.strip_prefix("why_") {
             format!("why-{why}")
         } else {
@@ -154,6 +156,8 @@ fn gui_check() {
         runner::samples::report_why_windows()
     } else if sample == "why-policy" {
         runner::samples::report_why_policy()
+    } else if sample == "why-pslog" {
+        runner::samples::report_why_pslog()
     } else if sample == "why-admin" {
         runner::samples::report_why_admin()
     } else if sample == "why-nobutton" {
@@ -227,6 +231,7 @@ fn gui_check() {
                     app.system_route = sample == "why-admin";
                     app.last_check = Some(match sample.as_str() {
                         "why-policy" => runner::samples::why_policy_check(),
+                        "why-pslog" => runner::samples::why_pslog_check(),
                         "why-admin" | "why-nobutton" => runner::samples::why_admin_check(),
                         "why-macos" => runner::samples::why_macos_check(),
                         "why-log" => runner::samples::why_log_check(),

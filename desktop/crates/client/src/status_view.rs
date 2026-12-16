@@ -1459,7 +1459,8 @@ impl AppView {
                     .text(joined),
             )
         });
-        let command_copy = item.command.clone().map(|command| {
+        let command_copy = (!item.commands.is_empty()).then(|| {
+            let command = open_pact_client::commands_text(&item.commands);
             let copied = self.command_copied == Some(index);
             let caption = match copied.then(|| self.command_note.outcome()).flatten() {
                 None => w.issue.copy_command,
@@ -1467,6 +1468,27 @@ impl AppView {
                 Some(CopyOutcome::Failed) => w.chrome.copy_failed,
             };
             let to_copy = command.clone();
+            // The button runs the very values that the copy box shows, and only when the app runs
+            // every one of them (a copy-only command stays in the box).
+            let run_button = item
+                .commands
+                .iter()
+                .all(|command| command.run() == open_pact_client::FixRun::Elevated)
+                .then(|| {
+                    let commands = item.commands.clone();
+                    let label = w.issue.run_command;
+                    let button = Button::new(("run-command", index))
+                        .label(label)
+                        .small()
+                        .debug_selector(move || format!("run-command-{index}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start(Operation::RunFix(commands.clone()), cx);
+                        }));
+                    self.in_view(format!("run-command-{index}"), button, cx)
+                        .probe(format!("run-command-{index}"))
+                        .role("button")
+                        .text(label)
+                });
             let button = Button::new(("copy-command", index))
                 .label(caption)
                 .small()
@@ -1497,10 +1519,17 @@ impl AppView {
                         .text(command),
                 )
                 .child(
-                    self.in_view(format!("copy-command-{index}"), button, cx)
-                        .probe(format!("copy-command-{index}"))
-                        .role("button")
-                        .text(caption),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            self.in_view(format!("copy-command-{index}"), button, cx)
+                                .probe(format!("copy-command-{index}"))
+                                .role("button")
+                                .text(caption),
+                        )
+                        .children(run_button),
                 )
         });
         card = card

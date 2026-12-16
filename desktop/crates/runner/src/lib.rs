@@ -18,6 +18,8 @@ pub mod desktop;
 #[cfg(feature = "client")]
 pub mod engine;
 pub mod file_lock;
+#[cfg(feature = "client")]
+pub mod fix_run;
 pub mod fleet;
 pub mod lang;
 pub mod link;
@@ -631,6 +633,17 @@ impl Runner {
     ) -> (usize, Result<CommandLog, String>) {
         let (index, outcome) = self.execute_indexed(program, args, None, |_| {});
         (index, outcome.and_then(strict))
+    }
+
+    /// Like `stream_any`, and it gives the index of the log entry of the call, also when the call
+    /// fails.
+    pub fn stream_any_logged(
+        &self,
+        program: &Path,
+        args: &[String],
+        line: impl FnMut(&str),
+    ) -> (usize, Result<CommandLog, String>) {
+        self.execute_indexed(program, args, None, line)
     }
 
     pub fn stream(

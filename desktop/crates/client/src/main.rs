@@ -40,7 +40,10 @@ use runner::{
 use rust_gui_testing_gpui::ProbeExt;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -190,7 +193,11 @@ fn route_of(system_measures: bool) -> CheckRoute {
 /// the accept of new rules end in a check, and on a device whose job measures and sends, neither
 /// may make a claim from the window.
 fn job_handles(operation: &Operation, route: CheckRoute) -> bool {
-    route == CheckRoute::SystemJob && matches!(operation, Operation::Check | Operation::Accept(_))
+    route == CheckRoute::SystemJob
+        && matches!(
+            operation,
+            Operation::Check | Operation::Accept(_) | Operation::RunFix(_)
+        )
 }
 
 /// How long Check now waits for the SYSTEM job to record a newer check.
@@ -325,6 +332,9 @@ enum Operation {
     Check,
     /// Sets the minimum password length of this Mac through the administrator prompt, then checks.
     SetMinLength(i32),
+    /// Runs the fix commands of one card as an administrator, then checks again. The values are
+    /// the ones that the card shows the text of: no string reaches the run.
+    RunFix(Vec<open_pact_client::FixCommand>),
     Changes,
     /// The company rules and their history. Reads only; writes no file.
     Rules,
@@ -436,6 +446,74 @@ fn after_recheck(
     }
 }
 
+/// What a run of the commands of a card means for the window. `Err` is the end of the operation,
+/// with the notice to show: the system is as it was, so no check runs. `Ok` is the note that stays
+/// beside the check, which runs at once.
+fn fix_outcome(ran: runner::fix_run::Ran) -> Result<Option<Notice>, Notice> {
+    use runner::fix_run::Ran;
+    match ran {
+        Ran::Cancelled => Err(Notice::NotChanged),
+        Ran::NotStarted(why) => Err(Notice::Text(why)),
+        Ran::Done => Ok(None),
+        // A step before the failing one may have changed the system: the check runs anyway.
+        Ran::Failed(code) => Ok(Some(Notice::FixFailed(code))),
+        Ran::Unknown => Ok(Some(Notice::FixUnknown)),
+    }
+}
+
+/// The line under the Check now button that the answer of an operation gives, or `None` for an
+/// answer that holds no check (a fix command that never ran, a status read). The check after a fix
+/// command comes inside `Noted`, or as `FixRecheckFailed` when it failed. The failed check after
+/// the password step (`RecheckFailed`) leaves the line as it was. An error is a failed check
+/// only for the operation that is a check; the error of a fix command is one that came before it
+/// ran, and the notice shows it.
+fn check_line_of(result: &Result<Outcome, String>, was_check: bool) -> Option<CheckLine> {
+    match result {
+        Ok(outcome) => outcome_check_line(outcome),
+        Err(error) if was_check => Some(CheckLine::Failed(check_failure(error))),
+        Err(_) => None,
+    }
+}
+
+/// A failed check that the line under the button already says in the shown language: the notice
+/// under the content does not repeat its error in English. The error stays in the Details.
+fn shown_by_line_only(result: &Result<Outcome, String>, ended: Option<&CheckLine>) -> bool {
+    matches!(ended, Some(CheckLine::Failed(_)))
+        && matches!(result, Err(_) | Ok(Outcome::FixRecheckFailed(None, _)))
+}
+
+fn outcome_check_line(outcome: &Outcome) -> Option<CheckLine> {
+    match outcome {
+        Outcome::Check(check, _) => {
+            let at = answered_at(check);
+            Some(if check.accepted {
+                CheckLine::Accepted(at)
+            } else {
+                CheckLine::Rejected(at)
+            })
+        }
+        Outcome::SystemCheck(_, end) => Some(if end.finished {
+            CheckLine::SystemJobDone(end.last_check.clone().unwrap_or_default())
+        } else {
+            CheckLine::SystemJobLate(end.last_check.clone().unwrap_or_default())
+        }),
+        Outcome::Noted(inner, _) => outcome_check_line(inner),
+        Outcome::FixRecheckFailed(_, error) => Some(CheckLine::Failed(check_failure(error))),
+        _ => None,
+    }
+}
+
+/// What the command of a card gives back when the check after it ran. The note about the command
+/// stays beside the check, and beside the failure of the check.
+fn after_fix(rechecked: Result<Outcome, String>, note: Option<Notice>) -> Result<Outcome, String> {
+    match (rechecked, note) {
+        (Ok(checked), None) => Ok(checked),
+        (Ok(checked), Some(note)) => Ok(Outcome::Noted(Box::new(checked), note)),
+        // The command ran, so a failed check is a check that failed, not an error of the click.
+        (Err(error), note) => Ok(Outcome::FixRecheckFailed(note, error)),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn set_min_length(_runner: &Runner, _min: i32) -> Result<SetResult, String> {
     Err("The minimum password length is set only on a Mac.".into())
@@ -506,6 +584,13 @@ enum Outcome {
     /// shown, so that the failure of the check does not hide the note. Without a note, the
     /// reading of the step is still kept.
     RecheckFailed(Option<Notice>, String, Option<Reading>),
+    /// The command of a card ran, and the check after it failed. The note says what the app could
+    /// not confirm about the command. Unlike `RecheckFailed`, this failure is the answer of a
+    /// check that the click started, so it writes the line under the button.
+    FixRecheckFailed(Option<Notice>, String),
+    /// The command of a card ran and the check after it gave the outcome inside; the note says what
+    /// the app could not confirm about the command. The window shows both.
+    Noted(Box<Outcome>, Notice),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     /// The company rules, read without a write.
@@ -792,7 +877,10 @@ impl Outcome {
     /// operation gave a value back: the password step was written and the check after it failed.
     fn failure(&self) -> Option<String> {
         match self {
-            Self::RecheckFailed(_, error, _) => Some(error.clone()),
+            Self::RecheckFailed(_, error, _) | Self::FixRecheckFailed(_, error) => {
+                Some(error.clone())
+            }
+            Self::Noted(inner, _) => inner.failure(),
             Self::ComputerInstallFailed(_, _, error) => Some(error.clone()),
             _ => None,
         }
@@ -829,8 +917,13 @@ impl Outcome {
             Self::NotChanged => w.issue.not_changed.into(),
             Self::Refused(notice) => notice.text(w),
             Self::Rechecked(check, _, _, _) if check.accepted => e.accepted.into(),
-            Self::RecheckFailed(Some(note), _, _) => note.text(w),
-            Self::RecheckFailed(None, error, _) => error.clone(),
+            Self::Noted(inner, _) => inner.summary(w),
+            Self::RecheckFailed(Some(note), _, _) | Self::FixRecheckFailed(Some(note), _) => {
+                note.text(w)
+            }
+            Self::RecheckFailed(None, error, _) | Self::FixRecheckFailed(None, error) => {
+                error.clone()
+            }
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Rules(_) => w.status.company_rules.into(),
@@ -971,6 +1064,10 @@ enum Notice {
     /// rule changed.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ResultUnknown,
+    /// The command of a card ended with this exit code. The check runs after it.
+    FixFailed(i32),
+    /// The command of a card gave no end that the app can read. The check runs after it.
+    FixUnknown,
     /// Two notices at once: the first, then the second.
     Both(Box<Notice>, Box<Notice>),
     /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
@@ -989,6 +1086,8 @@ impl Notice {
             Notice::AnotherChange => w.issue.another_change.to_owned(),
             Notice::Unconfirmed => w.issue.unconfirmed.to_owned(),
             Notice::ResultUnknown => w.issue.result_unknown.to_owned(),
+            Notice::FixFailed(code) => (w.issue.run_failed)(*code),
+            Notice::FixUnknown => w.issue.run_unknown.to_owned(),
             Notice::Both(first, second) => format!("{} {}", first.text(w), second.text(w)),
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
@@ -1055,7 +1154,8 @@ struct AppView {
     /// Whether the rules that only other systems ask for are open in the all-results list.
     other_systems_open: bool,
     last_check: Option<ClaimReport>,
-    /// Operation::Check runs now. Only its button shows the loading state.
+    /// A check runs now: Operation::Check, or the check after a fix command from the moment the
+    /// command has ended. Only its button shows the loading state.
     running_check: bool,
     /// How the last check ended, for the line under the button.
     check_line: Option<CheckLine>,
@@ -1555,6 +1655,7 @@ impl AppView {
         operation: Operation,
         steps: Arc<Mutex<Vec<JoinStep>>>,
         open_step: Arc<Mutex<Option<OpenStep>>>,
+        rechecking: Arc<AtomicBool>,
     ) -> Reply<Outcome> {
         let words = self.lang.words();
         let on_job = job_handles(&operation, self.check_route());
@@ -1726,6 +1827,42 @@ impl AppView {
                     }
                     .await;
                     after_recheck(rechecked, note, reading)
+                },
+            ),
+            Operation::RunFix(commands) => engine.call_marking(
+                "Run fix command",
+                Outcome::summary,
+                Outcome::failure,
+                async move {
+                    let session = engine::session(&installed)?;
+                    // One administrator prompt covers the whole card. Cancelled or not started, the
+                    // system is as it was, so no check runs.
+                    let ran =
+                        engine::blocking(move || Ok(runner::fix_run::run_fix(&runner, &commands)))
+                            .await?;
+                    let note = match fix_outcome(ran) {
+                        Ok(note) => note,
+                        Err(notice) => return Ok(Outcome::Refused(notice)),
+                    };
+                    // The window reads this flag and shows the check as running.
+                    rechecking.store(true, Ordering::Release);
+                    let rechecked = async {
+                        if on_job {
+                            let end = session
+                                .check_on_system_job(SYSTEM_CHECK_WAIT)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            Ok(Outcome::SystemCheck(status_of(&session).await?, end))
+                        } else {
+                            let check = session
+                                .check_with(on_step())
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            Ok(Outcome::Check(check, status_of(&session).await?))
+                        }
+                    }
+                    .await;
+                    after_fix(rechecked, note)
                 },
             ),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
@@ -2247,6 +2384,9 @@ impl AppView {
         let incoming = progress.clone();
         let open_step = self.open_step.clone();
         let seen_step = self.open_step.clone();
+        // Set by the operation when the check after a fix command starts.
+        let rechecking = Arc::new(AtomicBool::new(false));
+        let seen_recheck = rechecking.clone();
         cx.spawn(async move |this, cx| {
             let mut seen = None;
             loop {
@@ -2256,6 +2396,10 @@ impl AppView {
                 let Ok(keep_running) = this.update(cx, |this, cx| {
                     if !owns_progress(this.operation, mine, this.busy) {
                         return false;
+                    }
+                    if seen_recheck.load(Ordering::Acquire) && !this.running_check {
+                        this.note_recheck_started();
+                        cx.notify();
                     }
                     let step = *seen_step.lock().unwrap_or_else(|e| e.into_inner());
                     if step != seen {
@@ -2280,7 +2424,7 @@ impl AppView {
             }
         })
         .detach();
-        let reply = self.start_call(operation, progress, open_step);
+        let reply = self.start_call(operation, progress, open_step, rechecking);
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
@@ -2298,25 +2442,16 @@ impl AppView {
         true
     }
 
+    /// The command of a fix card has ended and its check runs: the Check now button shows it, and
+    /// the line of the older check goes, as when the check starts from the button.
+    fn note_recheck_started(&mut self) {
+        self.running_check = true;
+        self.check_line = None;
+    }
+
     /// The answer of the operation in flight arrived.
     fn on_reply(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
-        let ended = match &result {
-            Ok(Outcome::Check(check, _)) if self.running_check => {
-                let at = answered_at(check);
-                Some(if check.accepted {
-                    CheckLine::Accepted(at)
-                } else {
-                    CheckLine::Rejected(at)
-                })
-            }
-            Ok(Outcome::SystemCheck(_, end)) if self.running_check => Some(if end.finished {
-                CheckLine::SystemJobDone(end.last_check.clone().unwrap_or_default())
-            } else {
-                CheckLine::SystemJobLate(end.last_check.clone().unwrap_or_default())
-            }),
-            Err(error) if self.running_check => Some(CheckLine::Failed(check_failure(error))),
-            _ => None,
-        };
+        let ended = check_line_of(&result, self.running_check);
         self.busy = false;
         self.running_check = false;
         // The note of a click during the step has done its work.
@@ -2325,7 +2460,7 @@ impl AppView {
         }
         // The line under the button says the failure in the shown language. The full error stays
         // in the Details for IT, so the notice under the content does not repeat it in English.
-        if !matches!(ended, Some(CheckLine::Failed(_))) {
+        if !shown_by_line_only(&result, ended.as_ref()) {
             self.finish(result, cx);
         }
         // A successor that the finish started owns the line from here on.
@@ -2448,6 +2583,20 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
                 self.error = note;
+            }
+            // The check shows the state of the card; the note says what the command did.
+            Ok(Outcome::Noted(inner, note)) => {
+                self.finish(Ok(*inner), cx);
+                self.error = Some(match self.error.take() {
+                    Some(error) => Notice::Both(Box::new(note), Box::new(error)),
+                    None => note,
+                });
+                return;
+            }
+            // The same notice as a failed check after the password step.
+            Ok(Outcome::FixRecheckFailed(note, error)) => {
+                self.finish(Ok(Outcome::RecheckFailed(note, error, None)), cx);
+                return;
             }
             Ok(Outcome::RecheckFailed(note, error, reading)) => {
                 fresh = reading;
@@ -9424,6 +9573,285 @@ mod tests {
             });
         }
 
+        /// The check after a fix command is a check like Check now: its answer replaces the line of
+        /// an older check, also when the command ended with a note, and the click clears nothing
+        /// before that answer.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn the_check_after_a_fix_command_replaces_the_line_of_an_older_failed_check(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            let fix =
+                || crate::Operation::RunFix(vec![open_pact_client::FixCommand::ScriptBlockLogging]);
+            view.update_in(cx, |view, _, cx| {
+                view.check_line = Some(CheckLine::Failed(crate::CheckFailure::Unknown));
+                assert!(view.start(fix(), cx));
+                assert!(
+                    !view.running_check,
+                    "the button says Checking when the check runs, not while the prompt waits"
+                );
+                assert!(view.busy, "no second operation starts meanwhile");
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::Failed(crate::CheckFailure::Unknown)),
+                    "kept until the check answers"
+                );
+                let checked =
+                    Outcome::Check(samples::current_state_check(), samples::report_good());
+                view.on_reply(
+                    Ok(Outcome::Noted(
+                        Box::new(checked),
+                        crate::Notice::FixFailed(3),
+                    )),
+                    cx,
+                );
+                assert!(
+                    matches!(
+                        view.check_line,
+                        Some(CheckLine::Accepted(_) | CheckLine::Rejected(_))
+                    ),
+                    "{:?}",
+                    view.check_line
+                );
+            });
+            let (_, _, line) = shown(&view, cx);
+            assert!(!matches!(line, Some(CheckLine::Failed(_))), "{line:?}");
+        }
+
+        /// The administrator prompt of a fix command waits: the Check now button stays as it was
+        /// (not loading), and a click on it is refused as busy.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn the_check_button_stays_as_it_was_while_the_fix_prompt_waits(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                let words = &runner::words::EN;
+                assert_eq!(
+                    crate::check_button(words, view.running_check),
+                    crate::CheckButton {
+                        label: words.status.check_now,
+                        loading: false
+                    }
+                );
+                assert!(!view.start(crate::Operation::Check, cx));
+            });
+        }
+
+        /// The command has ended and its check runs: the button says Checking and takes no click,
+        /// and the line of the older check is gone, as when the check starts from the button.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn the_check_after_a_fix_command_shows_checking_from_the_moment_it_starts(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                view.check_line = Some(CheckLine::Rejected("14:30".into()));
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                view.note_recheck_started();
+                let words = &runner::words::EN;
+                assert_eq!(
+                    crate::check_button(words, view.running_check),
+                    crate::CheckButton {
+                        label: words.status.checking,
+                        loading: true
+                    }
+                );
+                assert_eq!(view.check_line, None);
+                assert!(!view.start(crate::Operation::Check, cx));
+                let checked =
+                    Outcome::Check(samples::current_state_check(), samples::report_good());
+                view.on_reply(Ok(checked), cx);
+                assert!(!view.running_check && !view.busy);
+                assert!(matches!(
+                    view.check_line,
+                    Some(CheckLine::Accepted(_) | CheckLine::Rejected(_))
+                ));
+            });
+        }
+
+        /// A check that fails after the password step leaves the line of the older check and the
+        /// focus as they were: the notice alone says it, as on main.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_failed_check_after_the_password_step_leaves_the_line_and_the_focus(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                view.check_line = Some(CheckLine::Rejected("14:30".into()));
+                assert!(view.start(crate::Operation::SetMinLength(14), cx));
+                view.on_reply(
+                    Ok(Outcome::RecheckFailed(
+                        None,
+                        "The gateway did not answer.".into(),
+                        None,
+                    )),
+                    cx,
+                );
+                assert_eq!(view.check_line, Some(CheckLine::Rejected("14:30".into())));
+                assert!(!view.refocus_check);
+                let text = view.error_text().expect("a notice");
+                assert!(text.contains("The gateway did not answer."), "{text}");
+            });
+        }
+
+        /// An error before the fix command ran (the session did not open, the reply was lost) is
+        /// the notice of the operation, and the line of the older check stays.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_error_before_a_fix_command_ran_shows_a_notice_and_keeps_the_line(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                view.check_line = Some(CheckLine::Rejected("14:30".into()));
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                view.on_reply(Err("USERPROFILE is not set".into()), cx);
+                assert_eq!(view.check_line, Some(CheckLine::Rejected("14:30".into())));
+                let text = view.error_text().expect("a notice");
+                assert!(text.contains("USERPROFILE is not set"), "{text}");
+            });
+        }
+
+        /// A check that failed after a fix command that ran cleanly shows the failure in the line,
+        /// as Check now does, and the notice does not repeat it.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_failed_check_after_a_clean_fix_command_shows_the_failure_in_the_line_only(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                view.on_reply(
+                    crate::after_fix(Err("The gateway did not answer.".into()), None),
+                    cx,
+                );
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::Failed(crate::CheckFailure::Unknown))
+                );
+                assert_eq!(view.error_text(), None);
+            });
+        }
+
+        /// A fix command that never ran leaves the line of the older check as it was.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_fix_command_that_never_ran_leaves_the_line_of_the_check(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                view.check_line = Some(CheckLine::Failed(crate::CheckFailure::Unknown));
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                view.on_reply(Ok(Outcome::Refused(crate::Notice::NotChanged)), cx);
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::Failed(crate::CheckFailure::Unknown))
+                );
+            });
+        }
+
+        /// The SYSTEM job that took the check after a fix command did not finish it in time: the
+        /// window says so, as Check now does.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_late_system_job_check_after_a_fix_command_shows_the_late_line(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            let late = open_pact_client::SystemCheck {
+                finished: false,
+                last_check: Some("2026-11-16T14:30:00Z".into()),
+            };
+            view.update_in(cx, |view, _, cx| {
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                let checked = Outcome::SystemCheck(samples::report_system_job_works(), late);
+                view.on_reply(
+                    Ok(Outcome::Noted(Box::new(checked), crate::Notice::FixUnknown)),
+                    cx,
+                );
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::SystemJobLate("2026-11-16T14:30:00Z".into()))
+                );
+            });
+        }
+
+        /// A check that failed before it measured after a fix command shows the failure and keeps
+        /// the note of the command, and neither says that the check ran.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_failed_check_after_a_fix_command_shows_the_failure_and_the_note(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            view.update_in(cx, |view, _, cx| {
+                assert!(view.start(
+                    crate::Operation::RunFix(vec![
+                        open_pact_client::FixCommand::ScriptBlockLogging
+                    ]),
+                    cx
+                ));
+                view.on_reply(
+                    Ok(Outcome::FixRecheckFailed(
+                        Some(crate::Notice::FixFailed(5)),
+                        "The gateway did not answer.".into(),
+                    )),
+                    cx,
+                );
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::Failed(crate::CheckFailure::Unknown))
+                );
+                let text = view.error_text().expect("a notice");
+                assert!(text.contains("exit code 5"), "{text}");
+                assert!(text.contains("The gateway did not answer."), "{text}");
+                assert!(!text.contains("check ran"), "{text}");
+            });
+        }
+
         /// What the window shows of a check, as the test reads it.
         fn shown(
             view: &gpui::Entity<AppView>,
@@ -10160,6 +10588,104 @@ mod tests {
             .expect("a notice");
         assert!(text.contains(EN.issue.result_unknown), "{text}");
         assert!(text.contains("The gateway did not answer."), "{text}");
+    }
+
+    #[test]
+    fn a_closed_prompt_or_a_start_that_failed_runs_no_check_and_any_other_end_does() {
+        use crate::fix_outcome;
+        use runner::fix_run::Ran;
+        assert!(matches!(
+            fix_outcome(Ran::Cancelled),
+            Err(Notice::NotChanged)
+        ));
+        assert!(matches!(
+            fix_outcome(Ran::NotStarted("no file".into())),
+            Err(Notice::Text(text)) if text == "no file"
+        ));
+        assert!(matches!(fix_outcome(Ran::Done), Ok(None)));
+        assert!(matches!(
+            fix_outcome(Ran::Failed(3)),
+            Ok(Some(Notice::FixFailed(3)))
+        ));
+        assert!(matches!(
+            fix_outcome(Ran::Unknown),
+            Ok(Some(Notice::FixUnknown))
+        ));
+    }
+
+    #[test]
+    fn the_note_of_a_command_stays_beside_the_check_and_beside_its_failure() {
+        use crate::after_fix;
+        let checked = Outcome::Check(
+            runner::samples::why_pslog_check(),
+            runner::samples::report_why_pslog(),
+        );
+        assert!(matches!(
+            after_fix(Ok(checked), None),
+            Ok(Outcome::Check(..))
+        ));
+        let checked = Outcome::Check(
+            runner::samples::why_pslog_check(),
+            runner::samples::report_why_pslog(),
+        );
+        assert!(matches!(
+            after_fix(Ok(checked), Some(Notice::FixFailed(5))),
+            Ok(Outcome::Noted(inner, Notice::FixFailed(5))) if matches!(*inner, Outcome::Check(..))
+        ));
+        assert!(matches!(
+            after_fix(Err("no answer".into()), Some(Notice::FixFailed(5))),
+            Ok(Outcome::FixRecheckFailed(Some(Notice::FixFailed(5)), error)) if error == "no answer"
+        ));
+        assert!(matches!(
+            after_fix(Err("no answer".into()), None),
+            Ok(Outcome::FixRecheckFailed(None, error)) if error == "no answer"
+        ));
+        assert_eq!(
+            Notice::FixFailed(5).text(&EN),
+            "The command ended with exit code 5."
+        );
+        assert_eq!(
+            Notice::FixFailed(5).text(&runner::words::CS),
+            "Příkaz skončil s kódem 5."
+        );
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_check_after_a_failed_command_shows_the_state_and_the_note(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::after_fix;
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Install,
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                crate::test_tool(),
+                crate::test_tool(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app
+        });
+        view.update_in(cx, |view, _, cx| {
+            let checked = Outcome::Check(
+                runner::samples::why_pslog_check(),
+                runner::samples::report_why_pslog(),
+            );
+            view.finish(after_fix(Ok(checked), Some(Notice::FixFailed(5))), cx)
+        });
+        let (text, shown, kept) = view.read_with(cx, |view, _| {
+            (
+                view.error_text().expect("a note"),
+                matches!(view.screen, Screen::Status(_)),
+                view.last_check.is_some(),
+            )
+        });
+        assert!(text.contains("exit code 5"), "{text}");
+        assert!(shown && kept);
     }
 
     #[test]

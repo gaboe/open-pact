@@ -679,34 +679,6 @@ impl Cause {
     }
 }
 
-/// The command that sets the Windows machine policy for the screen lock, for an administrator
-/// terminal. The app shows it and copies it; it never runs it.
-pub(crate) fn lock_policy_command(secs: u64) -> String {
-    format!(
-        r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d {secs} /f"#
-    )
-}
-
-/// The command that turns Gatekeeper back on, for a terminal. The app shows and copies it; it never runs it.
-pub(crate) const GATEKEEPER_COMMAND: &str = "sudo spctl --global-enable";
-
-/// The command that turns System Integrity Protection back on, for the Terminal of Recovery.
-pub(crate) const SIP_COMMAND: &str = "csrutil enable";
-
-/// The commands of the fixes, for an administrator terminal. A fix shows a command and copies it; no
-/// app runs it. They are here and not in `hints.rs`, because a command is no sentence to translate.
-pub(crate) const AUDIT_COMMAND: &str =
-    r#"auditpol /set /subcategory:"{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable"#;
-pub(crate) const AUDIT_LINE_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f"#;
-pub(crate) const PSLOG_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f"#;
-pub(crate) const POLICY_UPDATES_COMMAND: &str =
-    r#"reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /f"#;
-pub(crate) const FIREWALL_COMMAND: &str = "netsh advfirewall set allprofiles state on";
-pub(crate) const SIGNATURES_COMMAND: &str = "Update-MpSignature";
-pub(crate) const AUTOLOGIN_COMMANDS: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f
-reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultPassword /f"#;
-pub(crate) const SECURE_BOOT_COMMAND: &str = "shutdown /r /fw /t 0";
-
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
 /// maps each page to a launch command of its own, and runs nothing that a result or a file names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

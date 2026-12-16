@@ -8,6 +8,7 @@ mod cause;
 mod common;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod exec;
+mod fix_command;
 mod hints;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::device_config::DeviceConfig;
 
 pub use cause::{Cause, Pane};
+pub use fix_command::{FixCommand, FixRun, Step, Tool, commands_text};
 pub use hints::{
     Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring,
 };

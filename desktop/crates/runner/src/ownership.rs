@@ -442,21 +442,38 @@ pub fn system_off_command_text(machine: &Path, home: &Path) -> String {
 /// client's exit code. A cancelled prompt, a launch that fails and a child without an exit code all
 /// end it with a nonzero exit code.
 fn elevated_machine_client(machine: &Path, arguments: &str) -> Invocation {
-    let line = format!(
+    let line = elevated_wait_line(
+        &powershell_literal(&machine.to_string_lossy()),
+        &powershell_literal(arguments),
+    );
+    shell_invocation(Platform::Windows, &line)
+}
+
+/// The start of the stderr line of a wrapper whose elevated process did not start. The text after it
+/// is the reason.
+pub(crate) const ELEVATED_NOT_STARTED: &str = "The administrator process did not start: ";
+/// The stderr line of a wrapper whose elevated process ended without an exit code.
+pub(crate) const ELEVATED_NO_EXIT_CODE: &str = "The administrator process gave no exit code.";
+
+/// The PowerShell line that starts `file` through the `runas` verb and waits for it. `file` and
+/// `arguments` are PowerShell expressions, each of them a quoted literal or an expression that
+/// builds one. The line ends with the exit code of the elevated process; a cancelled prompt (stderr
+/// says `uac-cancelled-task`), a launch that fails and a process without an exit code end it with 1.
+pub(crate) fn elevated_wait_line(file: &str, arguments: &str) -> String {
+    format!(
         "$ErrorActionPreference = 'Stop'; \
          $info = New-Object System.Diagnostics.ProcessStartInfo; \
-         $info.FileName = {exe}; $info.Arguments = {arguments}; $info.Verb = 'runas'; $info.UseShellExecute = $true; \
+         $info.FileName = {file}; $info.Arguments = {arguments}; $info.Verb = 'runas'; $info.UseShellExecute = $true; \
          try {{ $run = [System.Diagnostics.Process]::Start($info); $null = $run.Handle; $run.WaitForExit() }} \
          catch {{ $e = $_.Exception; while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}; \
          if ($e -and $e.NativeErrorCode -eq 1223) {{ [Console]::Error.WriteLine('{cancelled}'); exit 1 }}; \
-         [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
-         if ($null -eq $run -or $null -eq $run.ExitCode) {{ [Console]::Error.WriteLine('The administrator process gave no exit code.'); exit 1 }}; \
+         [Console]::Error.WriteLine('{not_started}' + $_.Exception.Message); exit 1 }}; \
+         if ($null -eq $run -or $null -eq $run.ExitCode) {{ [Console]::Error.WriteLine('{no_code}'); exit 1 }}; \
          exit $run.ExitCode",
-        exe = powershell_literal(&machine.to_string_lossy()),
-        arguments = powershell_literal(arguments),
         cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
-    );
-    shell_invocation(Platform::Windows, &line)
+        not_started = ELEVATED_NOT_STARTED,
+        no_code = ELEVATED_NO_EXIT_CODE,
+    )
 }
 
 /// The UpgradeCode of the release MSI (`packaging/windows/open-pact-client.wxs`), in the form that

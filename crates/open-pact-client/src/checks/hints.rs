@@ -2,11 +2,8 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{
-    AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, Cause, FIREWALL_COMMAND,
-    GATEKEEPER_COMMAND, POLICY_UPDATES_COMMAND, PSLOG_COMMAND, Pane, SECURE_BOOT_COMMAND,
-    SIGNATURES_COMMAND, SIP_COMMAND, browser_name, iso_date, lock_policy_command,
-};
+use super::cause::{Cause, Pane, browser_name, iso_date};
+use super::fix_command::{FixCommand, commands_text};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -69,9 +66,17 @@ pub struct Fix {
     pub steps: Cow<'static, str>,
     /// A settings page that the app can open. The app maps it to a launch command of its own.
     pub pane: Option<Pane>,
-    /// A command to copy into an administrator terminal. An app shows and copies it, and never
-    /// runs it.
-    pub command: Option<Cow<'static, str>>,
+    /// The commands for an administrator terminal. An app shows their text and copies it; it runs
+    /// only a command whose `run()` says so, and only through its own run path.
+    pub commands: Vec<FixCommand>,
+}
+
+impl Fix {
+    /// The text of the copy box: the text of every command, one line for each step. `None` when
+    /// the fix has no command.
+    pub fn command_text(&self) -> Option<String> {
+        (!self.commands.is_empty()).then(|| commands_text(&self.commands))
+    }
 }
 
 impl From<Cow<'static, str>> for Fix {
@@ -79,7 +84,7 @@ impl From<Cow<'static, str>> for Fix {
         Fix {
             steps,
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }
     }
 }
@@ -153,16 +158,16 @@ const MERGED: &[&str] = &["process_audit", "web_protection"];
 /// step on its own line stays a step of its own for the translation of the app.
 fn merge(fixes: Vec<Fix>) -> Option<Fix> {
     let mut steps: Vec<Cow<'static, str>> = Vec::new();
-    let mut commands: Vec<Cow<'static, str>> = Vec::new();
+    let mut commands: Vec<FixCommand> = Vec::new();
     let mut pane = None;
     for fix in &fixes {
         if !steps.contains(&fix.steps) {
             steps.push(fix.steps.clone());
         }
-        if let Some(command) = &fix.command
-            && !commands.contains(command)
-        {
-            commands.push(command.clone());
+        for command in &fix.commands {
+            if !commands.contains(command) {
+                commands.push(*command);
+            }
         }
         pane = pane.or(fix.pane);
     }
@@ -174,7 +179,7 @@ fn merge(fixes: Vec<Fix>) -> Option<Fix> {
     Some(Fix {
         steps,
         pane,
-        command: (!commands.is_empty()).then(|| Cow::Owned(commands.join("\n"))),
+        commands,
     })
 }
 
@@ -209,11 +214,11 @@ fn raises(value: &str, required: i32) -> bool {
     current.is_some_and(|current| current < i64::from(required))
 }
 
-fn fix(steps: &'static str, pane: Option<Pane>, command: Option<&'static str>) -> Option<Fix> {
+fn fix(steps: &'static str, pane: Option<Pane>, command: Option<FixCommand>) -> Option<Fix> {
     Some(Fix {
         steps: Cow::Borrowed(steps),
         pane,
-        command: command.map(Cow::Borrowed),
+        commands: command.into_iter().collect(),
     })
 }
 
@@ -233,8 +238,12 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                     ),
                 },
                 pane: None,
-                command: limit
-                    .map(|minutes| Cow::Owned(lock_policy_command(u64::from(minutes) * 60))),
+                commands: limit
+                    .map(|minutes| FixCommand::LockPolicy {
+                        secs: minutes.saturating_mul(60),
+                    })
+                    .into_iter()
+                    .collect(),
             })
         }
         ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(Fix {
@@ -247,7 +256,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 ),
             },
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         (
             "screen_lock",
@@ -261,7 +270,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         ) => Some(Fix {
             steps: windows_saver_steps(required),
             pane: Some(Pane::WindowsScreenSaver),
-            command: None,
+            commands: Vec::new(),
         }),
         (
             _,
@@ -273,17 +282,17 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             },
         ) => log_days_fix(required, *security, *system, *oldest),
         (_, Os::Windows, Cause::LogCleared { .. }) => fix(LOG_CLEARED_STEPS, None, None),
-        (_, Os::Windows, Cause::AuditProcessCreationOff) => fix(AUDIT_STEPS, None, Some(AUDIT_COMMAND)),
-        (_, Os::Windows, Cause::AuditCommandLineOff) => fix(AUDIT_STEPS, None, Some(AUDIT_LINE_COMMAND)),
+        (_, Os::Windows, Cause::AuditProcessCreationOff) => fix(AUDIT_STEPS, None, Some(FixCommand::AuditProcessCreation)),
+        (_, Os::Windows, Cause::AuditCommandLineOff) => fix(AUDIT_STEPS, None, Some(FixCommand::AuditCommandLine)),
         (_, Os::Windows, Cause::ScriptBlockLoggingNotSet | Cause::ScriptBlockLoggingOff { .. }) => {
-            fix(PSLOG_STEPS, None, Some(PSLOG_COMMAND))
+            fix(PSLOG_STEPS, None, Some(FixCommand::ScriptBlockLogging))
         }
         (_, Os::Windows, Cause::CumulativeUpdate { .. } | Cause::NoCumulativeUpdate) => {
             fix(PATCH_STEPS, Some(Pane::WindowsUpdate), None)
         }
         (_, Os::Windows, Cause::UpdatesPaused { .. }) => fix(PAUSED_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::UpdatesOffByPolicy) => {
-            fix(POLICY_UPDATES_STEPS, None, Some(POLICY_UPDATES_COMMAND))
+            fix(POLICY_UPDATES_STEPS, None, Some(FixCommand::UpdatesPolicy))
         }
         (_, Os::Windows, Cause::UpdateAgentOff) => fix(AGENT_OFF_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::ReleaseEnded { .. }) => fix(ENDED_STEPS, Some(Pane::WindowsUpdate), None),
@@ -318,7 +327,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             fix(
                 FIREWALL_STEPS,
                 Some(Pane::WindowsFirewall),
-                Some(FIREWALL_COMMAND),
+                Some(FixCommand::Firewall),
             )
         }
         (_, Os::Windows, Cause::RealtimeOff) => fix(REALTIME_STEPS, Some(Pane::WindowsSecurityVirus), None),
@@ -332,7 +341,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Windows, Cause::SignaturesFrom { .. }) => fix(
             SIGNATURES_STEPS,
             Some(Pane::WindowsSecurityVirus),
-            Some(SIGNATURES_COMMAND),
+            Some(FixCommand::Signatures),
         ),
         (_, Os::Windows, Cause::FullScanAt { .. } | Cause::NoFullScan) => {
             fix(SCAN_STEPS, Some(Pane::WindowsSecurityVirus), None)
@@ -358,11 +367,11 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             "The client could not read the settings of {}. Check by hand that protection against dangerous websites is on, or tell IT.",
             browser_name(browser)
         )))),
-        (_, Os::Windows, Cause::AutoAdminLogon) => fix(AUTOLOGIN_STEPS, None, Some(AUTOLOGIN_COMMANDS)),
+        (_, Os::Windows, Cause::AutoAdminLogon) => fix(AUTOLOGIN_STEPS, None, Some(FixCommand::AutoLogin)),
         (_, Os::Windows, Cause::SecureBootOff) => fix(
             SECURE_BOOT_STEPS,
             Some(Pane::WindowsRecovery),
-            Some(SECURE_BOOT_COMMAND),
+            Some(FixCommand::SecureBootFirmware),
         ),
         (_, Os::Windows, Cause::LegacyBoot) => fix(LEGACY_BOOT_STEPS, None, None),
         (_, Os::Windows, Cause::AdminAccount) => fix(ADMIN_ACCOUNT_STEPS, Some(Pane::WindowsOtherUsers), None),
@@ -372,47 +381,47 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On…",
             ),
             pane: Some(Pane::MacFileVault),
-            command: None,
+            commands: Vec::new(),
         }),
         ("firewall", Os::Macos, Cause::FirewallOff) => Some(Fix {
             steps: Cow::Borrowed("Turn on the Firewall switch: System Settings > Network > Firewall."),
             pane: Some(Pane::MacFirewall),
-            command: None,
+            commands: Vec::new(),
         }),
         ("sip_enabled", Os::Macos, Cause::SipOff | Cause::SipPartlyOff { .. }) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
             ),
             pane: None,
-            command: Some(Cow::Borrowed(SIP_COMMAND)),
+            commands: vec![FixCommand::Sip],
         }),
         ("gatekeeper", Os::Macos, Cause::GatekeeperOff) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.",
             ),
             pane: None,
-            command: Some(Cow::Borrowed(GATEKEEPER_COMMAND)),
+            commands: vec![FixCommand::Gatekeeper],
         }),
         ("os_auto_updates", Os::Macos, Cause::MacUpdateCheckOff) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn on 'Check for updates': System Settings > General > Software Update > Automatic Updates (i).",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("os_auto_updates", Os::Macos, Cause::MacUpdateSystemFilesOff) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn on 'Install system data files and security updates': System Settings > General > Software Update > Automatic Updates (i).",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("os_supported", Os::Macos, Cause::MacVersion { .. }) => Some(Fix {
             steps: Cow::Borrowed(
                 "Install macOS 14 or newer: System Settings > General > Software Update.",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("remote_wipe", Os::Macos, Cause::ActivationLockOff) => Some(
             Cow::Borrowed("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
@@ -423,14 +432,14 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 "Make this account a standard user: System Settings > Users & Groups > the (i) next to the account > turn off 'Allow this user to administer this computer'. Keep a second administrator first.",
             ),
             pane: Some(Pane::MacUsers),
-            command: None,
+            commands: Vec::new(),
         }),
         ("auto_login", Os::Macos, Cause::AutoLoginUser { .. }) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
             ),
             pane: Some(Pane::MacUsers),
-            command: None,
+            commands: Vec::new(),
         }),
         ("antimalware_active" | "antimalware_realtime", Os::Macos, Cause::XProtectMissing) => {
             Some(Fix {
@@ -438,7 +447,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                     "Install the macOS updates: System Settings > General > Software Update. They restore the XProtect files.",
                 ),
                 pane: Some(Pane::MacSoftwareUpdate),
-                command: None,
+                commands: Vec::new(),
             })
         }
         (
@@ -450,26 +459,26 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 "Install the macOS updates: System Settings > General > Software Update. Then run the check again. If it stays unknown, tell IT.",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("os_patch_age_days", Os::Macos, Cause::MacUpdateAt { .. }) => Some(Fix {
             steps: Cow::Borrowed("Install updates: System Settings > General > Software Update."),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("os_patch_age_days", Os::Macos, Cause::NoMacUpdateEntry) => Some(Fix {
             steps: Cow::Borrowed(
                 "Install the latest macOS update: System Settings > General > Software Update. Then run the check again.",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("antimalware_signature_age_days", Os::Macos, Cause::XProtectPending { .. }) => Some(Fix {
             steps: Cow::Borrowed(
                 "Install the pending XProtect update: System Settings > General > Software Update.",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
-            command: None,
+            commands: Vec::new(),
         }),
         ("uptime_days", Os::Macos, Cause::BootedAt { .. }) => {
             Some(Cow::Borrowed("Restart this Mac: Apple menu > Restart.").into())
@@ -508,12 +517,12 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         ("screen_lock", Os::Linux, Cause::LockOff { desktop }) => Some(Fix {
             steps: lock_off_steps(required),
             pane: linux_lock_pane(desktop),
-            command: None,
+            commands: Vec::new(),
         }),
         ("screen_lock", Os::Linux, Cause::ScreenNeverIdle) => Some(Fix {
             steps: never_idle_steps(required),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("disk_encryption", Os::Linux, Cause::UnencryptedDevices { .. }) => {
             Some(Cow::Borrowed(LUKS_ASK_IT_STEPS).into())
@@ -523,7 +532,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 "No firewall service reports a state. Install and turn on one. Ubuntu: run 'sudo apt install ufw' and then 'sudo ufw enable'. Fedora: run 'sudo dnf install firewalld' and then 'sudo systemctl enable --now firewalld'.",
             ),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("antimalware_active", Os::Linux, Cause::ClamavInactive) => {
             Some(Cow::Borrowed(CLAMAV_ASK_IT_STEPS).into())
@@ -533,7 +542,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
             ),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("preboot_auth", Os::Linux, Cause::NeedsAdmin) => {
             Some(Cow::Borrowed(LUKS_ASK_IT_STEPS).into())
@@ -541,22 +550,22 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Linux, Cause::NeedsAdmin) if check == "log_oldest_record_days" => Some(Fix {
             steps: Cow::Borrowed(JOURNAL_GROUP_STEPS),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         (_, Os::Linux, Cause::NeedsAdmin) => Some(Fix {
             steps: Cow::Borrowed(LINUX_NEEDS_ADMIN_STEPS),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("screen_lock", Os::Linux, Cause::LockAfter { .. }) => Some(Fix {
             steps: lock_delay_steps(required),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("auto_login", Os::Linux, Cause::AutoLoginOn) => Some(Fix {
             steps: Cow::Borrowed(AUTO_LOGIN_STEPS),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         (
             "preboot_auth",
@@ -587,12 +596,12 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         ("log_oldest_record_days", Os::Linux, Cause::JournalOldest { .. }) => Some(Fix {
             steps: Cow::Borrowed(JOURNAL_GROUP_STEPS),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         ("uptime_days", Os::Linux, Cause::BootedAt { .. }) => Some(Fix {
             steps: Cow::Borrowed(RESTART_STEPS),
             pane: None,
-            command: None,
+            commands: Vec::new(),
         }),
         _ => None,
     }
@@ -694,7 +703,7 @@ fn log_days_fix(
             None => Cow::Borrowed(LOG_STEPS),
         },
         pane: Some(Pane::EventViewer),
-        command: None,
+        commands: Vec::new(),
     })
 }
 
@@ -1159,7 +1168,7 @@ mod tests {
                 )
                 .unwrap();
                 if fix.steps.contains("the command below") {
-                    let command = fix.command.unwrap_or_default();
+                    let command = fix.command_text().unwrap_or_default();
                     // A screen lock cause points to the lock command; any other cause (the
                     // causes of the other controls reach the same table) to a command of its own.
                     let lock = matches!(
@@ -1195,7 +1204,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(!fix.steps.contains("the command below") && fix.command.is_none());
+        assert!(!fix.steps.contains("the command below") && fix.command_text().is_none());
     }
 
     #[test]
@@ -1420,11 +1429,11 @@ mod tests {
             },
         ] {
             let sip = mac_fix("sip_enabled", "off", &[cause]);
-            assert_eq!(sip.command.as_deref(), Some("csrutil enable"));
+            assert_eq!(sip.command_text().as_deref(), Some("csrutil enable"));
         }
         let gatekeeper = mac_fix("gatekeeper", "off", &[Cause::GatekeeperOff]);
         assert_eq!(
-            gatekeeper.command.as_deref(),
+            gatekeeper.command_text().as_deref(),
             Some("sudo spctl --global-enable")
         );
     }
@@ -1631,7 +1640,7 @@ mod tests {
         let required = max(5);
         let fix = windows_fix(Some(&required), "none", &[Cause::SaverNone]).unwrap();
         assert_eq!(fix.pane, Some(Pane::WindowsScreenSaver));
-        assert_eq!(fix.command, None);
+        assert_eq!(fix.command_text(), None);
         assert!(
             fix.steps
                 .contains("Settings > Personalization > Lock screen > Screen saver"),
@@ -1662,15 +1671,20 @@ mod tests {
         .unwrap();
         assert_eq!(fix.pane, None);
         assert_eq!(
-            fix.command.as_deref(),
+            fix.command_text().as_deref(),
             Some(
                 r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d 300 /f"#
             )
         );
+        // The seconds come from the requirement, and the value is all that the command carries.
+        assert_eq!(
+            fix.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 300 }]
+        );
         assert!(fix.steps.contains("5 min or less"), "{}", fix.steps);
         // Without a limit there is no number to put in a command.
         let none = windows_fix(None, "gt_15min", &[Cause::LockPolicy { secs: 1200 }]).unwrap();
-        assert_eq!(none.command, None);
+        assert_eq!(none.command_text(), None);
     }
 
     #[test]
@@ -1684,7 +1698,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fix.pane, None);
-        assert_eq!(fix.command, None);
+        assert_eq!(fix.command_text(), None);
         assert!(fix.steps.contains("Ask IT"), "{}", fix.steps);
         assert!(fix.steps.contains("5 min or less"), "{}", fix.steps);
         let unlimited = windows_fix(None, "gt_15min", &[Cause::SaverByPolicy]).unwrap();
@@ -2164,7 +2178,8 @@ mod windows_steps_tests {
             pane("work_account", "admin", Cause::AdminAccount),
             Some(Pane::WindowsOtherUsers)
         );
-        let command = |check, value, cause: Cause| fix_of(check, value, None, &[cause]).command;
+        let command =
+            |check, value, cause: Cause| fix_of(check, value, None, &[cause]).command_text();
         // The card never offers a command that changes a protector, turns BitLocker on, or names a
         // drive: those steps are for the page of Windows, or for IT.
         for (check, value, cause) in [
@@ -2200,7 +2215,7 @@ mod windows_steps_tests {
             ),
         ] {
             let fix = fix_of(check, value, None, std::slice::from_ref(&cause));
-            assert_eq!(fix.command, None, "{cause:?}");
+            assert_eq!(fix.command_text(), None, "{cause:?}");
             assert!(
                 !fix.steps.contains("manage-bde"),
                 "{cause:?}: {}",
@@ -2229,7 +2244,7 @@ mod windows_steps_tests {
         let fix = fix_of("auto_login", "on", None, &[Cause::AutoAdminLogon]);
         assert!(fix.steps.contains("netplwiz"), "{}", fix.steps);
         assert!(fix.steps.contains("Windows Hello"), "{}", fix.steps);
-        let command = fix.command.unwrap();
+        let command = fix.command_text().unwrap();
         assert!(command.contains(r"Winlogon"), "{command}");
         assert!(
             command.contains("/v AutoAdminLogon /t REG_SZ /d 0"),
@@ -2288,6 +2303,39 @@ mod windows_steps_tests {
     }
 
     #[test]
+    fn a_card_holds_values_of_the_closed_list_that_the_run_path_runs() {
+        use crate::checks::FixCommand;
+        let logging = fix_of(
+            "powershell_logging",
+            "off",
+            None,
+            &[Cause::ScriptBlockLoggingNotSet],
+        );
+        assert_eq!(logging.commands, [FixCommand::ScriptBlockLogging]);
+        let audit = fix_of(
+            "process_audit",
+            "off",
+            None,
+            &[Cause::AuditProcessCreationOff, Cause::AuditCommandLineOff],
+        );
+        assert_eq!(
+            audit.commands,
+            [
+                FixCommand::AuditProcessCreation,
+                FixCommand::AuditCommandLine
+            ]
+        );
+        // The same cause twice is one command.
+        let twice = fix_of(
+            "process_audit",
+            "off",
+            None,
+            &[Cause::AuditCommandLineOff, Cause::AuditCommandLineOff],
+        );
+        assert_eq!(twice.commands, [FixCommand::AuditCommandLine]);
+    }
+
+    #[test]
     fn process_auditing_shows_only_the_command_of_each_missing_part() {
         let both = fix_of(
             "process_audit",
@@ -2295,7 +2343,7 @@ mod windows_steps_tests {
             None,
             &[Cause::AuditProcessCreationOff, Cause::AuditCommandLineOff],
         );
-        let commands = both.command.unwrap();
+        let commands = both.command_text().unwrap();
         assert!(
             commands.contains("auditpol /set /subcategory:"),
             "{commands}"
@@ -2312,7 +2360,7 @@ mod windows_steps_tests {
         // The steps are one text, not one for each part.
         assert_eq!(both.steps.matches("Run the command below").count(), 1);
         let one = fix_of("process_audit", "off", None, &[Cause::AuditCommandLineOff]);
-        let command = one.command.unwrap();
+        let command = one.command_text().unwrap();
         assert!(!command.contains("auditpol"), "{command}");
         assert!(
             command.contains("ProcessCreationIncludeCmdLine_Enabled"),
@@ -2402,7 +2450,7 @@ mod windows_steps_tests {
         // The steps name the requirement and no command: a copied command would set it unchecked.
         for min in [10, 12, 14, 15, 128] {
             let fix = measured("none", min);
-            assert_eq!(fix.command, None, "{min}");
+            assert_eq!(fix.command_text(), None, "{min}");
             assert!(
                 fix.steps.contains(&format!("set it to at least {min},")),
                 "{}",
@@ -2413,7 +2461,7 @@ mod windows_steps_tests {
         // A measured length that meets the requirement gets no steps.
         for value in ["12", "14"] {
             let met = measured(value, 12);
-            assert_eq!(met.command, None, "{value}");
+            assert_eq!(met.command_text(), None, "{value}");
             assert!(!met.steps.contains("at least"), "{}", met.steps);
         }
         // An unknown length is no number to set.
@@ -2426,7 +2474,7 @@ mod windows_steps_tests {
             &[],
         )
         .unwrap();
-        assert_eq!(unknown.command, None);
+        assert_eq!(unknown.command_text(), None);
     }
 
     #[test]
@@ -2536,7 +2584,7 @@ mod linux_cause_fix_tests {
         )
         .unwrap();
         assert!(fix.steps.contains("sudo ufw enable"));
-        assert_eq!(fix.command, None);
+        assert_eq!(fix.command_text(), None);
     }
 
     #[test]
@@ -2551,7 +2599,7 @@ mod linux_cause_fix_tests {
         )
         .unwrap();
         assert_eq!(fix.steps, CLAMAV_ASK_IT_STEPS);
-        assert_eq!(fix.command, None);
+        assert_eq!(fix.command_text(), None);
     }
 }
 
@@ -2582,7 +2630,7 @@ mod linux_new_cause_tests {
         ] {
             let fix = fix("preboot_auth", "hardware_only", cause);
             assert_eq!(fix.steps, LUKS_ASK_IT_STEPS);
-            assert_eq!(fix.command, None);
+            assert_eq!(fix.command_text(), None);
             assert_eq!(fix.pane, None);
         }
         let needs_admin = fix("preboot_auth", "unknown", Cause::NeedsAdmin);
@@ -2602,7 +2650,7 @@ mod linux_new_cause_tests {
         ] {
             let fix = fix("os_auto_updates", "off", cause);
             assert_eq!(fix.steps, UPDATES_ASK_IT_STEPS);
-            assert_eq!(fix.command, None);
+            assert_eq!(fix.command_text(), None);
         }
         let missing = fix(
             "antimalware_signature_age_days",
@@ -2618,7 +2666,7 @@ mod linux_new_cause_tests {
             },
         );
         assert_eq!(stale.steps, CLAMAV_ASK_IT_STEPS);
-        assert_eq!(stale.command, None);
+        assert_eq!(stale.command_text(), None);
     }
 
     #[test]
@@ -2644,7 +2692,7 @@ mod linux_new_cause_tests {
         ] {
             let fix = fix("web_protection", "off", cause);
             assert_eq!(fix.steps, BROWSER_ASK_IT_STEPS);
-            assert_eq!(fix.command, None);
+            assert_eq!(fix.command_text(), None);
         }
     }
 

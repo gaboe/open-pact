@@ -727,6 +727,15 @@ pub struct IssueWords {
     pub fix_label: &'static str,
     /// The button that copies a command. After the copy it shows the chrome words for two seconds.
     pub copy_command: &'static str,
+    /// The button that runs the command of the card as an administrator, then checks again.
+    pub run_command: &'static str,
+    /// The note under a card when the command ended with an exit code other than 0. The check runs
+    /// anyway, because a step before the failing one may have changed the system. The note does
+    /// not say that the check ran: the check can fail too, and it says so itself.
+    pub run_failed: fn(i32) -> String,
+    /// The note under a card when the app could not tell how the command ended. The check runs
+    /// anyway, and it says its own result.
+    pub run_unknown: &'static str,
     /// The button that opens the page of the system settings that the steps name.
     pub open_settings: &'static str,
     /// The two column labels of an item card, and the time of the check under its value.
@@ -1340,6 +1349,7 @@ pub(crate) mod wording_checks {
             EN.issue.why_label,
             EN.issue.fix_label,
             EN.issue.copy_command,
+            EN.issue.run_command,
             EN.issue.open_settings,
             EN.issue.fixes_wait,
             EN.issue.pending_title,
@@ -1642,6 +1652,7 @@ pub(crate) mod wording_checks {
             (EN.issue.why_label, CS.issue.why_label),
             (EN.issue.fix_label, CS.issue.fix_label),
             (EN.issue.copy_command, CS.issue.copy_command),
+            (EN.issue.run_command, CS.issue.run_command),
             (EN.issue.open_settings, CS.issue.open_settings),
             (EN.issue.now_label, CS.issue.now_label),
             (EN.issue.required_label, CS.issue.required_label),
@@ -3579,6 +3590,7 @@ mod cause_words_tests {
             (EN.issue.why_label, CS.issue.why_label),
             (EN.issue.fix_label, CS.issue.fix_label),
             (EN.issue.copy_command, CS.issue.copy_command),
+            (EN.issue.run_command, CS.issue.run_command),
             (EN.issue.open_settings, CS.issue.open_settings),
         ] {
             assert_ne!(english, czech);

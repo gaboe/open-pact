@@ -523,7 +523,12 @@ pub fn manifest_why() -> open_pact_core::Manifest {
         "{ integer = { min = 0, max = 3650 } }",
         "{ min = 30 }",
     );
-    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}{log}")).as_bytes())
+    let pslog = manifest_control(
+        "powershell_logging",
+        r#"["on", "off", "unknown"]"#,
+        r#""on""#,
+    );
+    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}{log}{pslog}")).as_bytes())
         .expect("a fictional manifest")
 }
 
@@ -692,6 +697,27 @@ pub fn why_admin_check() -> ClaimReport {
         "process_audit",
         ControlValue::from("unknown"),
         vec![open_pact_client::Cause::NeedsAdmin],
+    )
+}
+
+/// A Windows device whose PowerShell script block logging is not set: the card gives the command
+/// to copy, and the button that runs it as an administrator.
+pub fn report_why_pslog() -> Report {
+    why_report(
+        Os::Windows,
+        "powershell_logging = off, on required",
+        "Run the command below in an administrator terminal. It turns on script block logging for this computer.",
+        "powershell_logging",
+        ControlValue::from("off"),
+    )
+}
+
+/// The check of `report_why_pslog`: script block logging is not set.
+pub fn why_pslog_check() -> ClaimReport {
+    why_check(
+        "powershell_logging",
+        ControlValue::from("off"),
+        vec![open_pact_client::Cause::ScriptBlockLoggingNotSet],
     )
 }
 

@@ -325,9 +325,9 @@ pub struct IssueView {
     /// Why the control fails, from what the check read: one sentence per cause. Empty when the
     /// check found no cause, or the item has no local value.
     pub why: Vec<String>,
-    /// A command to copy for an administrator terminal. The app shows it and copies it; it never
-    /// runs it.
-    pub command: Option<String>,
+    /// The commands for an administrator terminal. The card shows their text and copies it. The
+    /// Run button runs these same values, and only those whose `run()` says so.
+    pub commands: Vec<open_pact_client::FixCommand>,
     /// A page of the system settings that the app can open for the owner.
     pub pane: Option<Pane>,
     /// The value is unknown because the run had no administrator right.
@@ -1264,7 +1264,7 @@ pub fn issue_view_on_device(
             deadline: None,
             grace: None,
             why: Vec::new(),
-            command: None,
+            commands: Vec::new(),
             pane: None,
             needs_admin: false,
         }
@@ -1349,7 +1349,7 @@ pub fn issue_view_on_device(
             deadline,
             grace,
             why: Vec::new(),
-            command: None,
+            commands: Vec::new(),
             pane: None,
             needs_admin: false,
         };
@@ -1422,10 +1422,10 @@ pub fn issue_view_on_device(
             fix(raise.is_some(), subject.id)
         },
         why,
-        command: cause_fix
+        commands: cause_fix
             .as_ref()
-            .and_then(|fix| fix.command.as_deref())
-            .map(str::to_owned),
+            .map(|fix| fix.commands.clone())
+            .unwrap_or_default(),
         // The Mac screen lock has no cause of its own, but its page opens from a failing item.
         pane: cause_fix.as_ref().and_then(|fix| fix.pane).or_else(|| {
             (!fixed && subject.id == "screen_lock" && device.os() == Some(Os::Macos))
@@ -5504,7 +5504,7 @@ mod tests {
         let view = why_view(&EN, &report, Some(&check));
         assert_eq!(view.why, vec!["The screen saver is (None)."]);
         assert_eq!(view.pane, Some(Pane::WindowsScreenSaver));
-        assert_eq!(view.command, None);
+        assert!(view.commands.is_empty());
         assert!(!view.needs_admin);
         let fix = view.fix.expect("steps");
         assert!(
@@ -5528,7 +5528,8 @@ mod tests {
             vec!["Počítač se podle zásady zamyká po 20 min. Spořič obrazovky se nepočítá."]
         );
         assert_eq!(view.pane, None);
-        let command = view.command.expect("a command");
+        assert!(!view.commands.is_empty());
+        let command = open_pact_client::commands_text(&view.commands);
         assert!(command.starts_with("reg add \"HKLM\\"), "{command}");
         assert!(command.contains("/d 300 /f"), "{command}");
     }
@@ -5614,7 +5615,7 @@ mod tests {
         );
         assert_eq!(english.pane, Some(Pane::EventViewer));
         // A command that sets a size can lower a log that is larger already, so the card has none.
-        assert_eq!(english.command, None);
+        assert!(english.commands.is_empty());
         let fix = english.fix.expect("steps");
         assert!(fix.contains("Do not lower a size"), "{fix}");
         assert!(fix.contains(&format!("passes on {day}.")), "{fix} {day}");
@@ -5651,7 +5652,7 @@ mod tests {
         let fix = device
             .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
             .expect("a fix");
-        assert_eq!(fix.command, None);
+        assert!(fix.commands.is_empty());
         assert!(
             fix.steps.contains("set it to at least 12,"),
             "{}",
@@ -5661,7 +5662,7 @@ mod tests {
         let met = device
             .cause_fix("password_min_length", &ControlValue::Integer(14), &[])
             .expect("steps");
-        assert_eq!(met.command, None);
+        assert!(met.commands.is_empty());
         // The manifest that the status does not confirm names no requirement and no command.
         let unconfirmed = Device {
             last_claim: report.last_claim.as_ref(),
@@ -5671,7 +5672,7 @@ mod tests {
         let none = unconfirmed
             .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
             .expect("steps");
-        assert_eq!(none.command, None);
+        assert!(none.commands.is_empty());
         assert!(!none.steps.contains("12"), "{}", none.steps);
         // Another control with no cause has no card of its own: the text of the gateway stays.
         assert_eq!(
@@ -5685,7 +5686,7 @@ mod tests {
         let report = samples::report_why_windows();
         // The claim log holds the value, and it holds no causes.
         let view = why_view(&EN, &report, None);
-        assert!(view.why.is_empty() && view.pane.is_none() && view.command.is_none());
+        assert!(view.why.is_empty() && view.pane.is_none() && view.commands.is_empty());
         // A check that meets the requirement is the fixed state: nothing is left to explain.
         let mut fixed = samples::why_windows_check();
         fixed.controls[0].value = ControlValue::Integer(5);
