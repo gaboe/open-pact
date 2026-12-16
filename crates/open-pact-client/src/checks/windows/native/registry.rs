@@ -97,7 +97,7 @@ pub(super) fn joined_value(root: &Root, sub: &str, name: &str) -> Option<Option<
     }
 }
 
-fn read_raw(root: &Root, sub: &str, name: &str) -> Raw {
+pub(super) fn read_raw(root: &Root, sub: &str, name: &str) -> Raw {
     let key = match open(root, sub) {
         Ok(key) => key,
         Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Raw::MissingKey,

@@ -80,11 +80,12 @@ fn screen_saver(root: &Root, windir: &str, system: bool) -> Result<String, ReadE
         probe_file(path, system)
     })
     .map_err(ReadError::Invalid)?;
-    // A fifth field only when a policy decided something, so a record without one reads as before.
-    if !policy.is_empty() {
-        record.push('|');
-        record.push_str(&policy);
-    }
+    // The fifth field: the letters of the settings that a policy set, empty when none. The sixth:
+    // "If you've been away, when should Windows require you to sign in again?" of this user.
+    record.push('|');
+    record.push_str(&policy);
+    record.push('|');
+    record.push_str(&registry::reg_value(root, DESKTOP, "DelayLockInterval"));
     Ok(record)
 }
 

@@ -10,6 +10,7 @@ pub(crate) mod eventlog;
 pub(crate) mod nt_buffers;
 pub(crate) mod os;
 pub(crate) mod policy;
+pub(crate) mod power_lock;
 pub(crate) mod regtext;
 pub(crate) mod screensaver;
 pub(crate) mod security;

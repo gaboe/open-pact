@@ -9,6 +9,8 @@ use open_pact_core::ControlValue;
 use time::Date;
 #[cfg(any(windows, test))]
 mod logic;
+#[cfg(any(windows, test))]
+use logic::power_lock;
 #[cfg(windows)]
 mod native;
 
@@ -279,25 +281,29 @@ pub fn screen_lock_minutes() -> Reading {
     }
 }
 
-/// The lock of this computer and the facts that decide it. An unreadable setting has no cause.
+/// The lock of this computer and the facts that decide it. An unreadable setting has no cause. The
+/// shortest of the policy, the screen saver and the power settings decides. The policy is also an
+/// upper bound: a screen saver or a power reading that cannot be judged leaves the policy.
 fn lock() -> (Lock, Vec<Cause>) {
-    match value("lock_policy") {
+    let policy = match value("lock_policy") {
         Some("!") | None => return (Lock::Unknown, Vec::new()),
         Some(value) if !value.is_empty() => match parse_dword(value) {
-            Some(seconds) if seconds > 0 => {
-                return (
-                    Lock::Seconds(u64::from(seconds)),
-                    vec![Cause::LockPolicy {
-                        secs: u64::from(seconds),
-                    }],
-                );
-            }
-            Some(_) => {}
+            Some(seconds) if seconds > 0 => Some(u64::from(seconds)),
+            Some(_) => None,
             None => return (Lock::Unknown, Vec::new()),
         },
-        _ => {}
+        _ => None,
+    };
+    let (rest, causes) = screen_savers_lock(
+        value("screen_savers").unwrap_or_default(),
+        value("power_lock"),
+        policy.is_some(),
+    );
+    match (policy, rest) {
+        (Some(policy), Lock::Seconds(rest)) if rest < policy => (Lock::Seconds(rest), causes),
+        (Some(secs), _) => (Lock::Seconds(secs), vec![Cause::LockPolicy { secs }]),
+        (None, rest) => (rest, causes),
     }
-    screen_savers_lock(value("screen_savers").unwrap_or_default())
 }
 
 /// Whether this run had no administrator right. A batch that does not say, such as a fixture, is
@@ -958,14 +964,18 @@ fn screen_saver_lock(active: Option<&str>, secure: Option<&str>, timeout: Option
 
 #[cfg(test)]
 fn parse_screen_savers(data: &str) -> &'static str {
-    screen_savers_lock(data).0.bucket()
+    screen_savers_lock(data, None, false).0.bucket()
 }
 
 /// The weakest screen saver lock of the users in `data`, and the facts that decide it: those of
 /// the user whose saver is the weakest. A saver whose program is missing locks nothing, and one
 /// that cannot be judged makes the whole answer unknown, with no cause. A record has an optional
-/// fifth field: the letters of the settings that a policy set (see `registry_sections.rs`).
-fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
+/// fifth field, the letters of the settings that a policy set, and an optional sixth, the sign-in
+/// delay of the user (see `registry_sections.rs`). `power` is the text of `power_lock`: the lock that
+/// the power settings cause counts for each user beside the screen saver, and the shorter decides.
+/// `limit` is true when a machine inactivity limit is in effect: on Modern Standby it also locks
+/// when the screen turns off, and a lock that only the limit causes has the cause `LockPolicy`.
+fn screen_savers_lock(data: &str, power: Option<&str>, limit: bool) -> (Lock, Vec<Cause>) {
     if data.is_empty() {
         return (Lock::Unknown, Vec::new());
     }
@@ -973,14 +983,19 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
     let mut causes = Vec::new();
     for user in data.split(';') {
         let fields: Vec<_> = user.split('|').collect();
-        let (active, secure, timeout, executable, policy) = match fields.as_slice() {
-            [active, secure, timeout, executable] => (active, secure, timeout, executable, &""),
+        let (active, secure, timeout, executable, policy, delay) = match fields.as_slice() {
+            [active, secure, timeout, executable] => {
+                (active, secure, timeout, executable, &"", &"")
+            }
             [active, secure, timeout, executable, policy] => {
-                (active, secure, timeout, executable, policy)
+                (active, secure, timeout, executable, policy, &"")
+            }
+            [active, secure, timeout, executable, policy, delay] => {
+                (active, secure, timeout, executable, policy, delay)
             }
             _ => return (Lock::Unknown, Vec::new()),
         };
-        let (lock, mut user_causes) = match (*active, *executable) {
+        let (lock, user_causes) = match (*active, *executable) {
             ("!", _) => (Lock::Unknown, Vec::new()),
             // Windows starts no saver without a saver program, so nothing locks.
             (_, "none") => (Lock::None, vec![Cause::SaverNone]),
@@ -988,18 +1003,61 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
             ("", _) => (Lock::None, vec![Cause::SaverOff]),
             _ => {
                 let lock = screen_saver_lock(Some(active), Some(secure), Some(timeout));
-                match (lock, *executable) {
+                let own = match (lock, *executable) {
                     (Lock::None | Lock::Unknown, _) | (_, "valid") => {
                         (lock, saver_causes(lock, active, secure))
                     }
                     (_, "missing") => (Lock::None, vec![Cause::SaverFileMissing]),
                     _ => (Lock::Unknown, Vec::new()),
+                };
+                // Under the limit a running saver also locks the session, whether or not it asks
+                // for a password: the shorter decides, and a tie goes to the saver's own lock.
+                let by_limit = if limit {
+                    limit_saver_lock(active, timeout, executable)
+                } else {
+                    Lock::None
+                };
+                match (by_limit, own.0) {
+                    (Lock::Unknown, _) => (Lock::Unknown, Vec::new()),
+                    (Lock::Seconds(secs), Lock::None | Lock::Unknown) => {
+                        (Lock::Seconds(secs), vec![Cause::LockPolicy { secs }])
+                    }
+                    (Lock::Seconds(secs), Lock::Seconds(own_secs)) if secs < own_secs => {
+                        (Lock::Seconds(secs), vec![Cause::LockPolicy { secs }])
+                    }
+                    _ => own,
                 }
             }
         };
         if lock == Lock::Unknown {
             return (Lock::Unknown, Vec::new());
         }
+        // The power settings lock the user too: the shorter of the two decides, and a tie goes to
+        // the screen saver.
+        let by_power = power.map(|text| {
+            let delay = power_lock::delay(delay);
+            let lock = power_lock::lock(text, delay, limit);
+            // The limit is the cause when the lock would be another without it.
+            let by_limit = limit && lock != power_lock::lock(text, delay, false);
+            (lock, by_limit)
+        });
+        let power_cause = |secs, by_limit| {
+            if by_limit {
+                Cause::LockPolicy { secs }
+            } else {
+                Cause::LockAfter { secs }
+            }
+        };
+        let (lock, mut user_causes) = match (lock, by_power) {
+            (_, Some((Lock::Unknown, _))) => return (Lock::Unknown, Vec::new()),
+            (Lock::None, Some((Lock::Seconds(secs), by_limit))) => {
+                (Lock::Seconds(secs), vec![power_cause(secs, by_limit)])
+            }
+            (Lock::Seconds(own), Some((Lock::Seconds(secs), by_limit))) if secs < own => {
+                (Lock::Seconds(secs), vec![power_cause(secs, by_limit)])
+            }
+            _ => (lock, user_causes),
+        };
         // The user cannot change the setting that decides when a policy set it: the card then
         // sends the user to IT, not to the dialog.
         if user_causes
@@ -1016,6 +1074,27 @@ fn screen_savers_lock(data: &str) -> (Lock, Vec<Cause>) {
         weakest = combined;
     }
     (weakest, causes)
+}
+
+/// When a running screen saver locks the session under a machine inactivity limit: at its timeout,
+/// with no regard for `ScreenSaverIsSecure`. It runs when it is active, its file is valid and the
+/// timeout is above zero. A saver that is off, whose file is missing or whose timeout is missing or
+/// zero locks nothing; a setting that cannot be read makes it unknown.
+fn limit_saver_lock(active: &str, timeout: &str, executable: &str) -> Lock {
+    match (active, executable) {
+        ("0" | "", _) | ("1", "missing") => Lock::None,
+        ("1", "valid") => match timeout {
+            "" => Lock::None,
+            text => text.trim().parse::<u64>().map_or(Lock::Unknown, |seconds| {
+                if seconds == 0 {
+                    Lock::None
+                } else {
+                    Lock::Seconds(seconds)
+                }
+            }),
+        },
+        _ => Lock::Unknown,
+    }
 }
 
 /// The letter of the setting that decides a cause: Active, Secure, Timeout or Executable. A setting
@@ -1316,6 +1395,7 @@ mod tests {
         let batch = batch();
         eprintln!("{}", batch.diagnostics);
         assert!(batch.completed, "{}", batch.diagnostics);
+        eprintln!("power_lock = {:?}", batch.values.get("power_lock"));
         for key in [
             "bitlocker",
             "firewall",
@@ -1323,6 +1403,7 @@ mod tests {
             "secure_boot",
             "autologin",
             "screen_savers",
+            "power_lock",
             "lock_policy",
             "os",
             "patch_date",
@@ -1838,7 +1919,11 @@ mod tests {
             ("1|1|300|valid;!|!|!|unknown", "unknown".into()),
             ("", "unknown".into()),
         ] {
-            assert_eq!(screen_savers_lock(data).0.minutes(), expected, "{data}");
+            assert_eq!(
+                screen_savers_lock(data, None, false).0.minutes(),
+                expected,
+                "{data}"
+            );
         }
     }
 
@@ -2133,6 +2218,274 @@ mod cause_tests {
         )
     }
 
+    /// The minutes that `screen_lock@2` reports for a batch with the power settings of the computer.
+    fn minutes_of(policy: &str, savers: &str, power: &str) -> (ControlValue, Vec<Cause>) {
+        let text = format!("lock_policy\t{policy}\nscreen_savers\t{savers}\npower_lock\t{power}\n");
+        let reading = with_values(&text, screen_lock_minutes);
+        (reading.value, reading.causes)
+    }
+
+    /// A test notebook: screen off after 240 s and sleep after 600 s plugged in, 300 s and 600 s on
+    /// battery.
+    const POWER: &str = "s0|240,600,1|300,600,1";
+
+    #[test]
+    fn a_modern_standby_notebook_locks_after_the_screen_is_off_and_the_delay() {
+        // "If you've been away" is set to 4 minutes: the battery is the weaker, 300 s + 240 s.
+        let saver = "|||none||240";
+        assert_eq!(
+            minutes_of("", saver, POWER),
+            (
+                ControlValue::Integer(9),
+                vec![Cause::LockAfter { secs: 540 }]
+            )
+        );
+        // The same notebook without a battery: 240 s + 240 s.
+        assert_eq!(
+            minutes_of("0", saver, "s0|240,600,1"),
+            (
+                ControlValue::Integer(8),
+                vec![Cause::LockAfter { secs: 480 }]
+            )
+        );
+        // The settings page of the notebook says "Every time", and a record from before the sixth field.
+        assert_eq!(
+            minutes_of("", "|||none||0", POWER).0,
+            ControlValue::Integer(5)
+        );
+        assert_eq!(minutes_of("", "|||none", POWER).0, ControlValue::Integer(5));
+    }
+
+    #[test]
+    fn a_modern_standby_sleep_timer_that_runs_out_before_the_display_one_turns_the_screen_off() {
+        assert_eq!(
+            minutes_of("", "|||none||60", "s0|600,120,1"),
+            (
+                ControlValue::Integer(3),
+                vec![Cause::LockAfter { secs: 180 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_machine_limit_also_locks_a_modern_standby_computer_when_the_screen_turns_off() {
+        // The limit is 6 minutes, the screen turns off after 2: the lock comes at 2 minutes.
+        assert_eq!(
+            minutes_of("360", "|||none||420", "s0|120,900,1"),
+            (
+                ControlValue::Integer(2),
+                vec![Cause::LockPolicy { secs: 120 }]
+            )
+        );
+        // Without a limit, the same settings lock after the screen is off and the delay.
+        assert_eq!(
+            minutes_of("", "|||none||420", "s0|120,900,1"),
+            (
+                ControlValue::Integer(9),
+                vec![Cause::LockAfter { secs: 540 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_machine_limit_locks_when_a_saver_that_asks_for_no_password_starts() {
+        // The saver starts after 2 minutes, the screen turns off after 6, the limit is 10 minutes.
+        assert_eq!(
+            minutes_of("600", "1|0|120|valid||420", "s0|360,900,1"),
+            (
+                ControlValue::Integer(2),
+                vec![Cause::LockPolicy { secs: 120 }]
+            )
+        );
+        // Without a limit the same saver locks nothing, and the screen off and the delay decide.
+        assert_eq!(
+            minutes_of("", "1|0|120|valid||420", "s0|360,900,1"),
+            (
+                ControlValue::Integer(13),
+                vec![Cause::LockAfter { secs: 780 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_saver_that_runs_under_the_limit_locks_whatever_its_password_setting_says() {
+        // The password setting is missing or unreadable: the saver still starts after 2 minutes.
+        for savers in ["1||120|valid||420", "1|!|120|valid||420"] {
+            assert_eq!(
+                minutes_of("600", savers, "s0|360,900,1"),
+                (
+                    ControlValue::Integer(2),
+                    vec![Cause::LockPolicy { secs: 120 }]
+                ),
+                "{savers}"
+            );
+        }
+        // A saver that asks for a password keeps its own cause on a tie with the limit.
+        assert_eq!(
+            minutes_of("600", "1|1|120|valid||420", "s0|360,900,1"),
+            (
+                ControlValue::Integer(2),
+                vec![Cause::SaverWait { secs: 120 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_saver_that_does_not_run_leaves_the_limit_to_the_power_settings() {
+        // The saver file is missing and the timeout is not set: the screen off at 360 s decides.
+        for savers in [
+            "1|0||missing||420",
+            "1|0|120|missing||420",
+            "0|0|120|valid||420",
+        ] {
+            assert_eq!(
+                minutes_of("600", savers, "s0|360,900,1"),
+                (
+                    ControlValue::Integer(6),
+                    vec![Cause::LockPolicy { secs: 360 }]
+                ),
+                "{savers}"
+            );
+        }
+        // A saver whose timeout cannot be read is unknown, and the limit stays the upper bound.
+        assert_eq!(
+            minutes_of("600", "1|0|!|valid||420", "s0|360,900,1"),
+            (
+                ControlValue::Integer(10),
+                vec![Cause::LockPolicy { secs: 600 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_sign_in_delay_of_never_leaves_only_the_screen_saver() {
+        assert_eq!(
+            minutes_of("", "|||none||-1", "s0|240,600,1"),
+            ("none".into(), vec![Cause::SaverNone])
+        );
+        assert_eq!(
+            minutes_of("", "1|1|600|valid||-1", "s0|240,600,1"),
+            (
+                ControlValue::Integer(10),
+                vec![Cause::SaverWait { secs: 600 }]
+            )
+        );
+    }
+
+    #[test]
+    fn the_shortest_of_the_saver_the_power_settings_and_the_policy_decides() {
+        // The power path is 540 s with a delay of 4 minutes.
+        // A saver that starts sooner than the power path keeps its own cause, also on a tie.
+        assert_eq!(
+            minutes_of("", "1|1|120|valid||240", POWER),
+            (
+                ControlValue::Integer(2),
+                vec![Cause::SaverWait { secs: 120 }]
+            )
+        );
+        assert_eq!(
+            minutes_of("", "1|1|540|valid||240", POWER),
+            (
+                ControlValue::Integer(9),
+                vec![Cause::SaverWait { secs: 540 }]
+            )
+        );
+        // A saver that starts later does not change the power path.
+        assert_eq!(
+            minutes_of("", "1|1|1200|valid||240", POWER),
+            (
+                ControlValue::Integer(9),
+                vec![Cause::LockAfter { secs: 540 }]
+            )
+        );
+        // A policy that is shorter than the screen off time wins.
+        assert_eq!(
+            minutes_of("240", "|||none||240", POWER),
+            (
+                ControlValue::Integer(4),
+                vec![Cause::LockPolicy { secs: 240 }]
+            )
+        );
+        // A policy that is longer than the screen off time does not: the screen off locks first.
+        assert_eq!(
+            minutes_of("900", "|||none||240", POWER),
+            (
+                ControlValue::Integer(5),
+                vec![Cause::LockPolicy { secs: 300 }]
+            )
+        );
+        // The policy is the bound when the power settings cannot be read.
+        assert_eq!(
+            minutes_of("900", "|||none||240", "!"),
+            (
+                ControlValue::Integer(15),
+                vec![Cause::LockPolicy { secs: 900 }]
+            )
+        );
+    }
+
+    #[test]
+    fn the_weakest_user_decides_with_the_sign_in_delay_of_each() {
+        assert_eq!(
+            minutes_of("", "|||none||240;|||none||600", "s0|240,600,1"),
+            (
+                ControlValue::Integer(14),
+                vec![Cause::LockAfter { secs: 840 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_power_setting_that_the_lock_does_not_use_cannot_cancel_a_valid_result() {
+        // A computer with no sleep reads no setting, and keeps its screen saver.
+        assert_eq!(
+            minutes_of("", "1|1|120|valid||", "none|!,!,1"),
+            (
+                ControlValue::Integer(2),
+                vec![Cause::SaverWait { secs: 120 }]
+            )
+        );
+        // Classic sleep needs the sleep time, not the display time.
+        assert_eq!(
+            minutes_of("", "|||none||", "s3|!,600,1"),
+            (
+                ControlValue::Integer(10),
+                vec![Cause::LockAfter { secs: 600 }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_power_setting_that_the_lock_uses_and_cannot_be_read_leaves_the_lock_unknown() {
+        // The policy of STANDBYIDLE could not be read, so the sleep time is not known.
+        assert_eq!(
+            minutes_of("", "|||none||", "s3|180,!,1"),
+            ("unknown".into(), Vec::new())
+        );
+        assert_eq!(
+            minutes_of("", "|||none||", "s0|!,600,1"),
+            ("unknown".into(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn power_settings_that_cannot_be_read_leave_the_lock_unknown() {
+        assert_eq!(
+            minutes_of("", "|||none||240", "!"),
+            ("unknown".into(), Vec::new())
+        );
+        assert_eq!(
+            minutes_of("", "|||none||!", "s0|240,600,1"),
+            ("unknown".into(), Vec::new())
+        );
+        // A batch without the key, such as a fixture, reads as it did.
+        let reading = with_values(
+            "lock_policy\t\nscreen_savers\t|||none\n",
+            screen_lock_minutes,
+        );
+        assert_eq!(reading.value, "none");
+    }
+
     #[test]
     fn a_policy_that_locks_the_computer_is_the_cause_whatever_the_saver_says() {
         assert_eq!(
@@ -2250,7 +2603,7 @@ mod cause_tests {
             assert_eq!(lock_of("0", savers), (value, causes), "{savers}");
         }
         assert_eq!(
-            lock_of("0", "1|1|300|valid|t|x"),
+            lock_of("0", "1|1|300|valid|t|300|x"),
             ("unknown", Vec::new()),
             "a record with too many fields is unreadable"
         );

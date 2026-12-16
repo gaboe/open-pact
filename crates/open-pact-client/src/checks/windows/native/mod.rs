@@ -14,6 +14,7 @@ mod error;
 mod eventlog;
 mod firewall;
 mod localtime;
+mod power;
 mod registry;
 mod registry_sections;
 mod security_sections;
@@ -92,6 +93,7 @@ const SECTIONS: &[Section] = &[
     ("security_cleared", eventlog::security_cleared),
     ("logs", eventlog::logs),
     ("desktop", registry_sections::desktop),
+    ("power_lock", power::read),
     ("os", registry_sections::os),
     ("process_audit", win32_sections::process_audit),
     ("powershell_logging", registry_sections::powershell_logging),
