@@ -123,6 +123,8 @@ pub use accept::{AcceptPreview, MANIFEST_CHANGED};
 use accept::{accept_expecting, accept_preview_json};
 use approval::APPROVAL_POLL_INTERVAL;
 use check::{check, check_dry_run, check_json};
+#[cfg(windows)]
+pub use checks::read_process_audit;
 pub use checks::{
     Cause, Fix, FixCommand, FixRun, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, Pane, Step, Tool,
     commands_text, fix_for_rule, fix_hint_for_rule_requiring,

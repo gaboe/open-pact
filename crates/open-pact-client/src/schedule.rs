@@ -5017,31 +5017,40 @@ fn clear_check_request(home: &Home) {
 }
 
 /// Asks the SYSTEM job of `home` to check now: writes the request, then starts the task. It
-/// returns at once and never checks or sends anything itself. The account that the job runs for may
-/// start the task (see `system_task_sddl`), so no administrator is needed.
-pub(crate) fn request_system_run(home: &Home) -> Result<()> {
-    request_system_run_with(
-        home,
-        crate::claim::current_os()?,
-        time::OffsetDateTime::now_utc().unix_timestamp(),
-        run_schtasks,
-    )
+/// returns the Unix second of the request and never checks or sends anything itself. The task starts
+/// only after that second has ended, so the wake that the job stores is later than the returned
+/// time. The account that the job runs for may start the task (see `system_task_sddl`), so no
+/// administrator is needed.
+pub(crate) fn request_system_run(home: &Home) -> Result<i64> {
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    request_system_run_with(home, crate::claim::current_os()?, at, |program, args| {
+        wait_past_second(at);
+        run_schtasks(program, args)
+    })
 }
 
-/// `request_system_run` with the clock and the start of `schtasks.exe` given.
+/// Returns once the clock is past the Unix second `at`, which takes less than a second.
+fn wait_past_second(at: i64) {
+    while time::OffsetDateTime::now_utc().unix_timestamp() <= at {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `request_system_run` with the clock and the start of `schtasks.exe` given. It returns `now`.
 fn request_system_run_with(
     home: &Home,
     os: open_pact_core::Os,
     now: i64,
     run: impl FnOnce(&Path, &[String]) -> Result<()>,
-) -> Result<()> {
+) -> Result<i64> {
     if os != open_pact_core::Os::Windows {
         bail!("A SYSTEM job exists only on Windows");
     }
     let id = task_id(&schedule_home(&home.0, true)?)?;
     home.write(CHECK_REQUEST, now.to_string().as_bytes())?;
     let args = ["/Run".to_owned(), "/TN".to_owned(), id];
-    run(&crate::machine::system_schtasks(), &args)
+    run(&crate::machine::system_schtasks(), &args)?;
+    Ok(now)
 }
 
 fn run_schtasks(program: &Path, args: &[String]) -> Result<()> {
@@ -10877,6 +10886,15 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             bail!("access is denied")
         });
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn the_task_starts_only_after_the_second_of_the_request_has_ended() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        wait_past_second(now);
+        assert!(time::OffsetDateTime::now_utc().unix_timestamp() > now);
+        // A second that is over already costs nothing.
+        wait_past_second(now - 5);
     }
 
     #[test]

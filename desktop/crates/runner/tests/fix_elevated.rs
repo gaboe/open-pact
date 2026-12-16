@@ -7,23 +7,23 @@
 
 //! The Run button of a Windows fix card, on a real Windows. It runs script block logging and both
 //! process audit commands through the elevated path of the app, then reads the registry and the
-//! audit policy back. It changes the machine policy, so it runs only in a virtual machine, as an
-//! administrator whose UAC elevates without a prompt. Before the run it exports the two registry
-//! keys with `reg.exe export` (exact bytes, nothing parsed) and reads the success setting of the
-//! audit; it stops before the first change when one of them fails. At the end it puts them back
-//! with `reg.exe import`, runs every put-back even when one fails or a tool does not start, and
-//! then fails when any of them failed:
+//! check of the audit back. It changes the machine policy, so it runs only in a disposable clean
+//! virtual machine, as an administrator whose UAC elevates without a prompt. It saves nothing and
+//! restores nothing: before its first write it stops unless the two registry values are absent and
+//! the audit of process creation is off (read by the check of open-pact, not from a tool's text).
+//! At the end it removes the two values it wrote and turns the audit off. Every step of that runs
+//! even when an earlier one fails, and the test then fails with all the errors:
 //! `cargo test -p runner --features client --test fix_elevated -- --ignored`.
 #![cfg(all(windows, feature = "client"))]
 
-use open_pact_client::FixCommand;
+use open_pact_client::{Cause, FixCommand, read_process_audit};
+use open_pact_core::ControlValue;
 use runner::fix_run::{Ran, run_fix};
 use runner::{Runner, update::windows_system_program};
 use std::io::ErrorKind;
-use std::path::PathBuf;
 use std::process::Command;
 use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY};
 
 const AUDIT: &str = "{0CCE922B-69AE-11D9-BED3-505054503030}";
 
@@ -43,51 +43,35 @@ const COMMAND_LINE: Value = Value {
     name: "ProcessCreationIncludeCmdLine_Enabled",
 };
 
-/// Runs a system tool. A tool that cannot start is a failed run with the reason as its text, so
-/// the caller records it like any other failure and goes on.
-fn system(program: &str, args: &[&str]) -> (bool, String) {
-    match Command::new(windows_system_program(program))
-        .args(args)
-        .output()
+fn open(value: Value, access: u32) -> Result<Option<RegKey>, String> {
+    match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(value.key, access | KEY_WOW64_64KEY)
     {
-        Ok(out) => (
-            out.status.success(),
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ),
-        Err(error) => (false, format!("{program} did not start: {error}")),
+        Ok(key) => Ok(Some(key)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "the key {} could not be opened: {error}",
+            value.key
+        )),
     }
 }
 
-fn machine() -> RegKey {
-    RegKey::predef(HKEY_LOCAL_MACHINE)
-}
-
-/// Whether the key is there. An error is any failure to open it other than that it is absent.
-fn key_exists(key: &str) -> Result<bool, String> {
-    match machine().open_subkey_with_flags(key, KEY_READ | KEY_WOW64_64KEY) {
+/// Whether the value is there, of any type. A key that is not there holds no value.
+fn value_exists(value: Value) -> Result<bool, String> {
+    let Some(key) = open(value, KEY_READ)? else {
+        return Ok(false);
+    };
+    match key.get_raw_value(value.name) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("the key {key} could not be opened: {error}")),
+        Err(error) => Err(format!("{} could not be read: {error}", value.name)),
     }
 }
 
 /// Removes the value. A value or key that is not there is done.
 fn delete_value(value: Value) -> Result<(), String> {
-    let key = match machine()
-        .open_subkey_with_flags(value.key, winreg::enums::KEY_SET_VALUE | KEY_WOW64_64KEY)
-    {
-        Ok(key) => key,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "the key {} could not be opened: {error}",
-                value.key
-            ));
-        }
+    let Some(key) = open(value, KEY_SET_VALUE)? else {
+        return Ok(());
     };
     match key.delete_value(value.name) {
         Ok(()) => Ok(()),
@@ -98,15 +82,8 @@ fn delete_value(value: Value) -> Result<(), String> {
 
 /// Whether the value is the number 1. An absent value is off.
 fn registry_is_on(value: Value) -> Result<bool, String> {
-    let key = match machine().open_subkey_with_flags(value.key, KEY_READ | KEY_WOW64_64KEY) {
-        Ok(key) => key,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(format!(
-                "the key {} could not be opened: {error}",
-                value.key
-            ));
-        }
+    let Some(key) = open(value, KEY_READ)? else {
+        return Ok(false);
     };
     match key.get_value::<u32, _>(value.name) {
         Ok(number) => Ok(number == 1),
@@ -115,147 +92,86 @@ fn registry_is_on(value: Value) -> Result<bool, String> {
     }
 }
 
-/// The audit policy of the creation of processes, as `auditpol /r` prints it.
-fn audit_text() -> Result<String, String> {
-    let (ok, text) = system(
-        "auditpol.exe",
-        &["/get", &format!("/subcategory:{AUDIT}"), "/r"],
-    );
-    if ok {
-        Ok(text)
+/// Turns the audit of successful process creation off. The subcategory is named by its GUID, so
+/// the tool needs no localized text.
+fn turn_audit_off() -> Result<(), String> {
+    let output = Command::new(windows_system_program("auditpol.exe"))
+        .args(["/set", &format!("/subcategory:{AUDIT}"), "/success:disable"])
+        .output()
+        .map_err(|error| format!("auditpol.exe did not start: {error}"))?;
+    if output.status.success() {
+        Ok(())
     } else {
-        Err(format!("the read of the audit failed: {text}"))
+        Err(format!(
+            "the audit could not be turned off: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
     }
 }
 
-fn set_audit_success(on: bool) -> bool {
-    let setting = if on { "enable" } else { "disable" };
-    system(
-        "auditpol.exe",
-        &[
-            "/set",
-            &format!("/subcategory:{AUDIT}"),
-            &format!("/success:{setting}"),
-        ],
-    )
-    .0
-}
-
-/// One key as it was before the run: the file that `reg export` made of it, or none when the key
-/// was absent.
-struct SavedKey {
-    value: Value,
-    export: Option<PathBuf>,
-}
-
-/// The state of the settings that the test changes.
-struct Saved {
-    /// Holds the export files until the test ends.
-    _folder: tempfile::TempDir,
-    keys: Vec<SavedKey>,
-    audit_success: bool,
-}
-
-impl Saved {
-    /// Saves the two keys and reads the audit. An error means that nothing was changed yet and
-    /// nothing can be put back, so the test stops before its first write.
-    fn read() -> Result<Self, String> {
-        let folder =
-            tempfile::tempdir().map_err(|error| format!("no folder for the export: {error}"))?;
-        let mut keys = Vec::new();
-        for (number, value) in [LOGGING, COMMAND_LINE].into_iter().enumerate() {
-            let export = if key_exists(value.key)? {
-                let file = folder.path().join(format!("key{number}.reg"));
-                let (ok, text) = system(
-                    "reg.exe",
-                    &[
-                        "export",
-                        &format!(r"HKLM\{}", value.key),
-                        &file.to_string_lossy(),
-                        "/y",
-                    ],
-                );
-                if !ok {
-                    return Err(format!("the export of {} failed: {text}", value.key));
-                }
-                Some(file)
-            } else {
-                None
-            };
-            keys.push(SavedKey { value, export });
+/// Stops the test unless the machine is clean: both values absent, and the audit of successful
+/// process creation off, as the check of open-pact reads it.
+fn require_clean_machine() -> Result<(), String> {
+    for value in [LOGGING, COMMAND_LINE] {
+        if value_exists(value)? {
+            return Err(format!(
+                "{} is already set in {}: use a disposable clean VM",
+                value.name, value.key
+            ));
         }
-        Ok(Self {
-            _folder: folder,
-            keys,
-            audit_success: audit_text()?.contains("Success"),
-        })
     }
-
-    /// Puts the settings back as they were. Every put-back runs, and the result holds one line for
-    /// each that failed. A key that was there is imported again after its value is removed, so a
-    /// value that the run made and the key did not hold goes too. A key that was absent is removed.
-    fn restore(&self) -> Vec<String> {
-        let mut failed = Vec::new();
-        for saved in &self.keys {
-            let key = saved.value.key;
-            let result = match &saved.export {
-                Some(file) => delete_value(saved.value).and_then(|()| {
-                    let (ok, text) = system("reg.exe", &["import", &file.to_string_lossy()]);
-                    if ok {
-                        Ok(())
-                    } else {
-                        Err(format!("the import of {key} failed: {text}"))
-                    }
-                }),
-                None => match machine().delete_subkey_all(key) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(format!("the key {key} could not be removed: {error}")),
-                },
-            };
-            if let Err(error) = result {
-                failed.push(format!("the restore of {key} failed: {error}"));
-            }
-        }
-        if !set_audit_success(self.audit_success) {
-            failed.push("the restore of the audit failed".to_owned());
-        }
-        failed
+    let (value, causes) = read_process_audit();
+    if !causes.contains(&Cause::AuditProcessCreationOff) {
+        return Err(format!(
+            "the audit of process creation is not off, or it cannot be read (the check says \
+             {value:?}): use a disposable clean VM and run as an administrator"
+        ));
     }
+    Ok(())
+}
+
+/// Removes the two values and turns the audit off. Every step runs; the result holds one line for
+/// each that failed.
+fn clean_up() -> Vec<String> {
+    let mut failed = Vec::new();
+    for value in [LOGGING, COMMAND_LINE] {
+        if let Err(error) = delete_value(value) {
+            failed.push(error);
+        }
+    }
+    if let Err(error) = turn_audit_off() {
+        failed.push(error);
+    }
+    failed
 }
 
 #[test]
-#[ignore = "changes the machine policy: run only in the Windows VM"]
+#[ignore = "changes the machine policy: run only in a disposable clean Windows VM"]
 fn the_three_commands_of_a_card_run_with_one_elevation_and_set_what_the_check_reads() {
-    let saved = Saved::read().expect("the settings could not be saved: nothing was changed");
-    // The run must be the cause of what it reads, so the three settings start off.
-    let cleared = delete_value(LOGGING)
-        .and(delete_value(COMMAND_LINE))
-        .is_ok()
-        && set_audit_success(false)
-        && matches!(registry_is_on(LOGGING), Ok(false))
-        && matches!(registry_is_on(COMMAND_LINE), Ok(false));
-    let ran = cleared.then(|| {
-        run_fix(
-            &Runner::default(),
-            &[
-                FixCommand::ScriptBlockLogging,
-                FixCommand::AuditProcessCreation,
-                FixCommand::AuditCommandLine,
-            ],
-        )
-    });
+    require_clean_machine().expect("the VM is not clean: nothing was changed");
+    let ran = run_fix(
+        &Runner::default(),
+        &[
+            FixCommand::ScriptBlockLogging,
+            FixCommand::AuditProcessCreation,
+            FixCommand::AuditCommandLine,
+        ],
+    );
     let read = (
         registry_is_on(LOGGING),
         registry_is_on(COMMAND_LINE),
-        audit_text(),
+        read_process_audit(),
     );
-    let failed = saved.restore();
+    let failed = clean_up();
     assert!(failed.is_empty(), "{}", failed.join("; "));
-    assert!(cleared, "the three settings could not be turned off first");
-    assert_eq!(ran, Some(Ran::Done));
+    assert_eq!(ran, Ran::Done);
     assert_eq!(read.0, Ok(true), "script block logging is on");
     assert_eq!(read.1, Ok(true), "the command line is in the audit");
-    let audit = read.2.expect("the audit read back");
-    assert!(audit.contains("Success"), "{audit}");
+    assert_eq!(
+        read.2.0,
+        ControlValue::Text("on".to_owned()),
+        "the check of the audit reads on after the run: {:?}",
+        read.2.1
+    );
 }

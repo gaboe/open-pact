@@ -561,6 +561,15 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
     }
 }
 
+/// The process creation audit as the check reads it now: its value and what is off. The test of the
+/// fix button in a Windows VM reads it here, so it needs no text of the audit tool, which is localized.
+#[cfg(windows)]
+pub fn read_process_audit() -> (ControlValue, Vec<Cause>) {
+    windows::forget();
+    let reading = windows::process_audit();
+    (reading.value, reading.causes)
+}
+
 /// A check that waits for a system tool for seconds. It starts first, on a thread of its own.
 const SLOW: &[&str] = &["antimalware_signature_age_days"];
 
