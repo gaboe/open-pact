@@ -574,6 +574,11 @@ pub(crate) fn run(
     // one starts first, on a thread of its own, and the others run beside it, so the run takes
     // as long as the slowest tool and not as long as all of them. The rest stay on this thread:
     // a test fixture of a reader is local to the thread that sets it.
+    // Every run reads the machine again: a desktop app runs many checks in one process.
+    #[cfg(any(target_os = "windows", test))]
+    if os == Os::Windows {
+        windows::forget();
+    }
     std::thread::scope(|scope| {
         let mut slow = Vec::new();
         let mut found = Found {
@@ -654,6 +659,14 @@ mod tests {
             }
         }
         run(os, &controls, None, Run::Foreground).results
+    }
+
+    /// The values of a Windows run are read again by the next run in the same process.
+    #[test]
+    fn a_windows_run_reads_the_machine_again() {
+        let before = windows::batch_address();
+        run(Os::Windows, &[], None, Run::Foreground);
+        assert_ne!(before, windows::batch_address());
     }
 
     #[test]

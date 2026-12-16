@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 #[cfg(test)]
 use super::buckets;
@@ -22,7 +24,34 @@ struct Batch {
     completed: bool,
 }
 
-static VALUES: OnceLock<Batch> = OnceLock::new();
+/// The batch of the newest run, or none before the first read of a run.
+type Newest = Mutex<Option<&'static Batch>>;
+
+/// The values of the newest run. A desktop app runs many checks in one process, so each run reads
+/// again (`forget`), and the reads inside one run share one batch.
+static VALUES: Newest = Newest::new(None);
+
+/// Makes the next read collect again. `checks::run` calls it at the start of each Windows run.
+pub(super) fn forget() {
+    forget_in(&VALUES);
+}
+
+fn forget_in(newest: &Newest) {
+    *newest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The batch of the newest run; the first caller collects it, and the others wait for the same
+/// one. A run leaves one batch behind for the life of the process, which keeps `value` handing
+/// out `&'static str`.
+fn newest_in(newest: &Newest, collect: impl FnOnce() -> Batch) -> &'static Batch {
+    let mut held = newest.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(batch) = *held {
+        return batch;
+    }
+    let batch: &'static Batch = Box::leak(Box::new(collect()));
+    *held = Some(batch);
+    batch
+}
 
 /// The text of a value, and nothing for a number or null.
 fn text(value: &ControlValue) -> &str {
@@ -856,13 +885,19 @@ fn batch() -> &'static Batch {
     if let Some(batch) = contract_adapter::batch() {
         return batch;
     }
-    VALUES.get_or_init(|| {
+    newest_in(&VALUES, || {
         let batch = collect();
         if !batch.completed {
             eprintln!("warning: {}", batch.diagnostics);
         }
         batch
     })
+}
+
+/// The address of the batch that the next read gets, for a test of the run.
+#[cfg(test)]
+pub(super) fn batch_address() -> usize {
+    std::ptr::from_ref(batch()) as usize
 }
 
 /// Reads every value, and gives up on a section that is still running after a minute.
@@ -2724,6 +2759,40 @@ mod cause_tests {
 #[cfg(test)]
 #[path = "../../tests/contracts/adapters/windows.rs"]
 pub(super) mod contract_adapter;
+
+#[cfg(test)]
+mod fresh_reads {
+    use super::*;
+    use std::cell::Cell;
+
+    fn batch_with(name: &str) -> Batch {
+        Batch {
+            values: BTreeMap::from([(name.to_owned(), "1".to_owned())]),
+            diagnostics: String::new(),
+            completed: true,
+        }
+    }
+
+    /// A desktop app checks many times in one process: each run reads the machine again, and the
+    /// reads inside one run read it once.
+    #[test]
+    fn each_run_collects_again_and_the_reads_of_one_run_share_a_batch() {
+        let newest = Newest::new(None);
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            batch_with("one")
+        };
+        let first = newest_in(&newest, read);
+        assert!(std::ptr::eq(first, newest_in(&newest, read)));
+        assert!(std::ptr::eq(first, newest_in(&newest, read)));
+        assert_eq!(reads.get(), 1, "one run reads once");
+        forget_in(&newest);
+        let second = newest_in(&newest, read);
+        assert_eq!(reads.get(), 2, "the next run reads again");
+        assert!(!std::ptr::eq(first, second));
+    }
+}
 
 #[cfg(test)]
 mod timestamp_pins {
