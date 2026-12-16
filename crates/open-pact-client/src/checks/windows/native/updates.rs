@@ -70,10 +70,5 @@ fn patch_date_text(ctx: &Ctx) -> Result<Option<String>, ReadError> {
         registry::Read::Value(text) => text,
         _ => String::new(),
     };
-    Ok(updates::patch_date(
-        &packages,
-        &value("CurrentBuild"),
-        &value("UBR"),
-        ctx.now,
-    ))
+    Ok(updates::patch_date(&packages, &value("UBR"), ctx.now))
 }

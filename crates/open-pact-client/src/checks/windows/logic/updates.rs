@@ -296,19 +296,25 @@ fn is_rollup(name: &str) -> bool {
     })
 }
 
+/// The UBR of a rollup: the second field of its version, `5200` in `26100.5200.1.1`. The build
+/// before it is not compared, because 25H2 and 26H2 keep the 26100 rollups.
+fn rollup_ubr(name: &str) -> Option<&str> {
+    let (_, version) = name.split_once("~~")?;
+    version.split('.').nth(1)
+}
+
 /// `patch_date`: the UTC date, `yyyy-MM-dd`, of the newest cumulative update of the running build,
-/// `""` for none, and `None` when a package has a date that cannot be a patch date. `build` and
-/// `ubr` are `CurrentBuild` and `UBR`. Between Patch Tuesday and the restart no package is
-/// installed, and the package of the running build still decides: it is `UninstallPending`.
-pub(crate) fn patch_date(packages: &[Package], build: &str, ubr: &str, now: i64) -> Option<String> {
+/// `""` for none, and `None` when a package has a date that cannot be a patch date. `ubr` is `UBR`.
+/// Between Patch Tuesday and the restart no package is installed, and the package of the running
+/// build still decides: it is `UninstallPending`.
+pub(crate) fn patch_date(packages: &[Package], ubr: &str, now: i64) -> Option<String> {
     let rollups: Vec<&Package> = packages.iter().filter(|p| is_rollup(&p.name)).collect();
     let number = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
-    let mut chosen: Vec<&Package> = if number(build) && number(ubr) {
-        let prefix = format!("~~{build}.{ubr}.");
+    let mut chosen: Vec<&Package> = if number(ubr) {
         rollups
             .iter()
             .copied()
-            .filter(|p| p.state != STATE_NOT_PRESENT && p.name.contains(&prefix))
+            .filter(|p| p.state != STATE_NOT_PRESENT && rollup_ubr(&p.name) == Some(ubr))
             .collect()
     } else {
         Vec::new()
@@ -599,7 +605,7 @@ mod tests {
             "Package_for_Office",
             "Package_for_Driver",
         ] {
-            let found = patch_date(&[package(name, STATE_INSTALLED, Some(7))], "", "", NOW);
+            let found = patch_date(&[package(name, STATE_INSTALLED, Some(7))], "", NOW);
             assert_eq!(found.as_deref(), Some(""), "{name}");
         }
     }
@@ -612,7 +618,6 @@ mod tests {
                 STATE_INSTALLED,
                 Some(7),
             )],
-            "",
             "",
             NOW,
         );
@@ -630,9 +635,9 @@ mod tests {
                 utc: NOW + 120,
             }),
         };
-        assert_eq!(patch_date(&[future], "", "", NOW), None);
+        assert_eq!(patch_date(&[future], "", NOW), None);
         assert_eq!(
-            patch_date(&[package(ROLLUP, STATE_INSTALLED, None)], "", "", NOW),
+            patch_date(&[package(ROLLUP, STATE_INSTALLED, None)], "", NOW),
             None
         );
         let old = Package {
@@ -643,13 +648,13 @@ mod tests {
                 utc: NOW - 86_400,
             }),
         };
-        assert_eq!(patch_date(&[old], "", "", NOW), None);
+        assert_eq!(patch_date(&[old], "", NOW), None);
     }
 
     #[test]
     fn only_installed_rollups_count_without_a_running_build() {
         for state in [2, 5, 1, STATE_NOT_PRESENT] {
-            let found = patch_date(&[package(ROLLUP, state, Some(7))], "26100", "1", NOW);
+            let found = patch_date(&[package(ROLLUP, state, Some(7))], "1", NOW);
             assert_eq!(found.as_deref(), Some(""), "state {state}");
         }
     }
@@ -663,31 +668,25 @@ mod tests {
                 Some(20),
             ),
             package(
-                "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9974.1.0",
+                "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9800.1.0",
                 5,
                 Some(1),
             ),
         ];
         // 20 days before 2026-12-10 is 2026-11-20.
         assert_eq!(
-            patch_date(&packages, "26100", "9711", NOW).as_deref(),
+            patch_date(&packages, "9711", NOW).as_deref(),
             Some("2026-11-20")
         );
         // A pending newer build alone is not the running build.
-        assert_eq!(
-            patch_date(&packages[1..], "26100", "9711", NOW).as_deref(),
-            Some("")
-        );
+        assert_eq!(patch_date(&packages[1..], "9711", NOW).as_deref(), Some(""));
         // A removed running build is not either.
         let removed = package(
             "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9711.1.0",
             STATE_NOT_PRESENT,
             Some(1),
         );
-        assert_eq!(
-            patch_date(&[removed], "26100", "9711", NOW).as_deref(),
-            Some("")
-        );
+        assert_eq!(patch_date(&[removed], "9711", NOW).as_deref(), Some(""));
     }
 
     #[test]
@@ -705,8 +704,58 @@ mod tests {
             ),
         ];
         assert_eq!(
-            patch_date(&packages, "26100", "9711", NOW).as_deref(),
+            patch_date(&packages, "9711", NOW).as_deref(),
             Some("2026-12-07")
+        );
+    }
+
+    fn stamp_2026(month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<Stamp> {
+        Some(Stamp {
+            year: 2026,
+            utc: unix_seconds(2026, month, day, hour, minute, second)?,
+        })
+    }
+
+    /// A 26H2 device of 2026-12-16 (CurrentBuild 26300, UBR 5200), as DISM listed its rollups.
+    /// `running` is the state of 5200; 5300 is the newer update that waits to install.
+    fn rollups_between_download_and_restart(running: i32) -> Vec<Package> {
+        let rollup = |version: &str, state: i32, installed: Option<Stamp>| Package {
+            name: format!("Package_for_RollupFix~31bf3856ad364e35~amd64~~{version}"),
+            state,
+            installed,
+        };
+        vec![
+            rollup("26100.5100.1.1", 6, stamp_2026(11, 11, 9, 0, 0)),
+            rollup("26100.5180.1.1", 6, stamp_2026(11, 18, 9, 0, 0)),
+            rollup("26100.5200.1.1", running, stamp_2026(11, 20, 9, 0, 0)),
+            rollup("26100.5300.1.1", 5, stamp_2026(12, 1, 9, 0, 0)),
+            rollup(
+                "26100.1742.1.10",
+                2,
+                Some(Stamp {
+                    year: 1,
+                    utc: -62_135_596_800,
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_26h2_device_finds_the_rollup_of_its_running_ubr() {
+        // 2026-12-16 12:00 UTC, after the download.
+        let now = unix_seconds(2026, 12, 16, 12, 0, 0).expect("a valid time");
+        // Restart pending: 5200 is UninstallPending, and the build is 26300, not 26100. The UBR
+        // alone picks 5200, so the date is its date, not the date of the waiting 5300.
+        assert_eq!(
+            patch_date(&rollups_between_download_and_restart(1), "5200", now).as_deref(),
+            Some("2026-11-20")
+        );
+        // Before the download: 5200 is Installed and 5300 does not exist.
+        let mut before = rollups_between_download_and_restart(STATE_INSTALLED);
+        before.retain(|p| !p.name.contains("~~26100.5300."));
+        assert_eq!(
+            patch_date(&before, "5200", now).as_deref(),
+            Some("2026-11-20")
         );
     }
 
