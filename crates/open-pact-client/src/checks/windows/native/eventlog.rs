@@ -23,6 +23,9 @@ use super::{Ctx, Output, wide};
 
 const SECURITY_CLEARED: &str = "*[System[EventID=1102]]";
 const SYSTEM_CLEARED: &str = "*[System[EventID=104]]";
+/// The full starts of Windows: its own record at each start, written in the clock of that moment.
+const WINDOWS_STARTED: &str =
+    "*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12]]";
 
 /// The end of the log that a read starts at.
 #[derive(Clone, Copy)]
@@ -206,6 +209,12 @@ fn first_time(log: &str, xpath: &str, start: Start) -> Result<Option<i64>, ReadE
         Some(event) => Ok(Some(SystemRenderer::new()?.time(&event)?)),
         None => Ok(None),
     }
+}
+
+/// The Unix time of the newest full start of Windows, or `None` when the System log holds no record
+/// of one. An error is a log that cannot be read.
+pub(super) fn windows_started() -> Result<Option<i64>, ReadError> {
+    first_time("System", WINDOWS_STARTED, Start::Newest)
 }
 
 /// Every System event 104 that `ClearedLogName` takes: its time and the name of the cleared log.

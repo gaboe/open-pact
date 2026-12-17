@@ -866,6 +866,9 @@ pub const WORDS: Words = Words {
         copy_command: "Kopírovat příkaz",
         run_command: "Spustit jako správce",
         run_unknown: "Nepotvrzeno: aplikace nemohla zjistit, jak příkaz skončil.",
+        run_restart: "Restartujte počítač. Nová doba zamknutí platí až po restartu.",
+        run_not_needed: "Nic se nezměnilo: počítač už má tuto hodnotu nebo přísnější.",
+        run_could_not_read: "Windows neumožnil open-pact přečíst aktuální hodnotu, proto se nic nezměnilo. Spusťte příkaz níže v PowerShellu jako správce.",
         run_failed: |code: i32| format!("Příkaz skončil s kódem {code}."),
         open_settings: "Otevřít nastavení",
         now_label: "Teď na počítači",
@@ -1763,6 +1766,114 @@ const LIBRARY: &[(&str, &str)] = &[
         "Obrazovka se zamkne po {} bez vstupu.",
     ),
     (
+        "The limit of {} applies after the next restart.",
+        "Limit {} začne platit až po příštím restartu.",
+    ),
+    (
+        "The screen turns off after {}, and only then Windows asks for sign-in.",
+        "Obrazovka se vypne po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "When plugged in, the screen turns off after {}, and only then Windows asks for sign-in.",
+        "Při napájení ze sítě se obrazovka vypne po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "On battery, the screen turns off after {}, and only then Windows asks for sign-in.",
+        "Na baterii se obrazovka vypne po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "The screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+        "Obrazovka se vypne po {} a Windows chce přihlášení až po dalších {}: celkem {}.",
+    ),
+    (
+        "When plugged in, the screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+        "Při napájení ze sítě se obrazovka vypne po {} a Windows chce přihlášení až po dalších {}: celkem {}.",
+    ),
+    (
+        "On battery, the screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+        "Na baterii se obrazovka vypne po {} a Windows chce přihlášení až po dalších {}: celkem {}.",
+    ),
+    (
+        "The computer goes to sleep after {}, and only then Windows asks for sign-in.",
+        "Počítač se uspí po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "When plugged in, the computer goes to sleep after {}, and only then Windows asks for sign-in.",
+        "Při napájení ze sítě se počítač uspí po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "On battery, the computer goes to sleep after {}, and only then Windows asks for sign-in.",
+        "Na baterii se počítač uspí po {} a teprve potom Windows chce přihlášení.",
+    ),
+    (
+        "Turning off the screen or sleep does not lock this computer either.",
+        "Počítač nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "Turning off the screen or sleep does not lock some accounts on this computer either.",
+        "Některé účty v tomto počítači nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "When plugged in, turning off the screen or sleep does not lock this computer either.",
+        "Při napájení ze sítě počítač nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "When plugged in, turning off the screen or sleep does not lock some accounts on this computer either.",
+        "Při napájení ze sítě některé účty v tomto počítači nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "On battery, turning off the screen or sleep does not lock this computer either.",
+        "Na baterii počítač nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "On battery, turning off the screen or sleep does not lock some accounts on this computer either.",
+        "Na baterii některé účty v tomto počítači nezamkne ani vypnutí obrazovky, ani režim spánku.",
+    ),
+    (
+        "The lock limit is set, but Windows counts it only after a restart. Restart the computer, then check again.",
+        "Limit zamknutí je nastavený, ale Windows ho počítají až po restartu. Restartujte počítač a pak zkontrolujte znovu.",
+    ),
+    (
+        "Without administrator rights, ask IT: a policy sets the screen saver, so you cannot change it in the settings.",
+        "Bez práv správce se zeptejte IT: spořič obrazovky nastavuje zásada, takže ho v nastavení nezměníte.",
+    ),
+    (
+        "This computer must lock after {} min or less. Run the command below as an administrator. Windows then locks after {} min without input, and also when the screen turns off. It applies to every user of this computer. Restart the computer after it.",
+        "Počítač se musí zamknout nejpozději po {} min. Spusťte příkaz níže jako správce. Windows se pak zamkne po {} min bez vstupu a také při vypnutí obrazovky. Platí to pro všechny uživatele počítače. Potom počítač restartujte.",
+    ),
+    (
+        "The longest time that Windows accepts is {} min, so the command writes that.",
+        "Nejdelší čas, který Windows přijmou, je {} min, proto ho příkaz zapíše.",
+    ),
+    (
+        "Without administrator rights, use the screen saver instead.",
+        "Bez práv správce použijte místo toho spořič obrazovky.",
+    ),
+    (
+        "Windows on this computer has no minimum password length, so a local account can have a short password or none.",
+        "Windows v tomto počítači nemají nastavenou minimální délku hesla, takže místní účet může mít krátké heslo nebo žádné.",
+    ),
+    (
+        "The minimum password length of local accounts on this computer is {}.",
+        "Minimální délka hesla místních účtů v tomto počítači je {}.",
+    ),
+    (
+        "This is a rule of this computer, not your password. Run the command below as an administrator: it sets the minimum password length of local accounts to {}.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Spusťte příkaz níže jako správce: nastaví minimální délku hesla místních účtů na {}.",
+    ),
+    (
+        "Your current password stays valid. The minimum counts when a local account gets a new password.",
+        "Současné heslo platí dál. Minimum se použije, až místní účet dostane nové heslo.",
+    ),
+    (
+        "The rule covers only local accounts. It does not apply to the password of a Microsoft account or to a Windows Hello PIN, and this check does not read them.",
+        "Pravidlo platí jen pro místní účty. Nevztahuje se na heslo účtu Microsoft ani na PIN Windows Hello a tato kontrola je nečte.",
+    ),
+    (
+        "If this check fails again later, a policy of an organization sets the minimum. Ask whoever manages this computer.",
+        "Pokud tato kontrola později znovu selže, nastavuje minimum zásada organizace. Požádejte toho, kdo počítač spravuje.",
+    ),
+    (
         "The client does not read the screen lock of {}. It reads GNOME and KDE only.",
         "Klient neumí přečíst zámek obrazovky v prostředí {}. Čte pouze GNOME a KDE.",
     ),
@@ -1957,10 +2068,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "A policy sets this screen saver setting, so the Screen saver dialog does not change it.",
         "Toto nastavení spořiče obrazovky určuje zásada, takže ho dialog Spořič obrazovky nezmění.",
-    ),
-    (
-        "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {} min or less, and 'On resume, display logon screen' turned on.",
-        "Toto nastavení spořiče obrazovky určuje zásada, takže ho dialog Spořič obrazovky nezmění. Požádejte IT, aby zásadu změnilo: libovolný spořič, čekání {} min nebo méně a zapnutá volba, která po obnovení zobrazí přihlašovací obrazovku.",
     ),
     (
         "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy so that the screen locks after the longest time that IT allows, or less.",

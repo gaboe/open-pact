@@ -17,6 +17,9 @@
       "wait_for": "id:copy-command-0"
     },
     {
+      "wait_for": "id:run-command-0"
+    },
+    {
       "tree": "why-policy"
     },
     {

@@ -1,0 +1,32 @@
+{
+  "size": [
+    520,
+    1700
+  ],
+  "steps": [
+    {
+      "wait_for": "id:item-why-0"
+    },
+    {
+      "wait_for": "id:item-steps-0"
+    },
+    {
+      "wait_for": "id:item-command-0"
+    },
+    {
+      "wait_for": "id:copy-command-0"
+    },
+    {
+      "wait_for": "id:run-command-0"
+    },
+    {
+      "wait_for": "id:open-pane-0"
+    },
+    {
+      "tree": "why-lock"
+    },
+    {
+      "png": "why-lock"
+    }
+  ]
+}

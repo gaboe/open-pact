@@ -1,9 +1,11 @@
 //! The fix commands that a control card can show. A command is a value of a closed list, not a
 //! string: the card renders its text from the same steps that the app runs, so what the owner
 //! copies and what the Run button does cannot drift. No text from the UI, the manifest or the
-//! gateway reaches a run path; the one parameter is the lock time of `LockPolicy`, a number.
+//! gateway reaches a run path; the parameters are numbers: the lock time of `LockPolicy` and the length of `PasswordLength`.
 
 use std::borrow::Cow;
+
+use open_pact_core::ControlValue;
 
 /// One fix command that a card can show. The list is closed, as `Pane` is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum FixCommand {
     AutoLogin,
     /// Windows: sets the machine policy that locks the screen after `secs`.
     LockPolicy { secs: u32 },
+    /// Windows: sets the minimum length of local passwords to `chars` characters.
+    PasswordLength { chars: u8 },
     /// Windows: restarts into the firmware setup, where Secure Boot is turned on.
     SecureBootFirmware,
     /// macOS: turns Gatekeeper on.
@@ -39,6 +43,7 @@ pub enum Tool {
     Reg,
     Auditpol,
     Netsh,
+    Net,
     /// The PowerShell cmdlet `Update-MpSignature`, which has no file of its own.
     UpdateMpSignature,
     Shutdown,
@@ -53,6 +58,7 @@ impl Tool {
             Tool::Reg => "reg",
             Tool::Auditpol => "auditpol",
             Tool::Netsh => "netsh",
+            Tool::Net => "net",
             Tool::UpdateMpSignature => "Update-MpSignature",
             Tool::Shutdown => "shutdown",
             Tool::Spctl => "sudo spctl",
@@ -114,7 +120,37 @@ impl FixCommand {
             FixCommand::SecureBootFirmware,
             FixCommand::Gatekeeper,
             FixCommand::Sip,
+            FixCommand::PasswordLength { chars: 10 },
         ]
+    }
+
+    /// Whether the command needs a restart before it takes effect. The lock time of a machine policy
+    /// is read when Windows starts, so the card says so after the run.
+    pub fn needs_restart(&self) -> bool {
+        matches!(self, FixCommand::LockPolicy { .. })
+    }
+
+    /// The control whose value the command raises to a limit, when a fresh reading can tell that the
+    /// limit is already met. The other commands have none. The lock command has none: the lock of
+    /// the check is the shortest of several sources and can be a screen saver of one account, so no
+    /// reading of it tells what the machine key holds. The elevated script reads the key itself.
+    pub fn limited_control(&self) -> Option<&'static str> {
+        match self {
+            FixCommand::PasswordLength { .. } => Some("password_min_length"),
+            _ => None,
+        }
+    }
+
+    /// Whether `fresh`, the value of `limited_control` read now, still falls short of what the command
+    /// writes. A value that is no number (`none`, `unknown`) falls short, so the command runs. A command
+    /// without a limit always runs.
+    pub fn still_needed(&self, fresh: &ControlValue) -> bool {
+        match (self, fresh) {
+            (FixCommand::PasswordLength { chars }, ControlValue::Integer(length)) => {
+                i64::from(*length) < i64::from(*chars)
+            }
+            _ => true,
+        }
     }
 
     /// The program calls of the command, in order.
@@ -191,6 +227,14 @@ impl FixCommand {
                     &["delete", WINLOGON, "/v", "DefaultPassword", "/f"],
                 ),
             ],
+            FixCommand::PasswordLength { chars } => vec![Step {
+                tool: Tool::Net,
+                args: ["accounts"]
+                    .map(Cow::Borrowed)
+                    .into_iter()
+                    .chain([Cow::Owned(format!("/minpwlen:{chars}"))])
+                    .collect(),
+            }],
             FixCommand::LockPolicy { secs } => vec![Step {
                 tool: Tool::Reg,
                 args: [
@@ -225,17 +269,19 @@ impl FixCommand {
             .join("\n")
     }
 
-    /// Whether the app runs the command. Only the three Windows commands of the first slice run.
+    /// Whether the app runs the command. The Windows commands that set one policy value run; the rest
+    /// are copied.
     pub fn run(&self) -> FixRun {
         match self {
             FixCommand::ScriptBlockLogging
             | FixCommand::AuditProcessCreation
-            | FixCommand::AuditCommandLine => FixRun::Elevated,
+            | FixCommand::AuditCommandLine
+            | FixCommand::LockPolicy { .. }
+            | FixCommand::PasswordLength { .. } => FixRun::Elevated,
             FixCommand::UpdatesPolicy
             | FixCommand::Firewall
             | FixCommand::Signatures
             | FixCommand::AutoLogin
-            | FixCommand::LockPolicy { .. }
             | FixCommand::SecureBootFirmware
             | FixCommand::Gatekeeper
             | FixCommand::Sip => FixRun::CopyOnly,
@@ -290,6 +336,7 @@ mod tests {
             FixCommand::SecureBootFirmware => 8,
             FixCommand::Gatekeeper => 9,
             FixCommand::Sip => 10,
+            FixCommand::PasswordLength { .. } => 11,
         }
     }
 
@@ -319,12 +366,13 @@ mod tests {
                 "shutdown /r /fw /t 0",
                 "sudo spctl --global-enable",
                 "csrutil enable",
+                "net accounts /minpwlen:10",
             ]
         );
     }
 
     #[test]
-    fn the_app_runs_exactly_the_three_windows_commands_of_the_first_slice() {
+    fn the_app_runs_the_windows_commands_that_set_one_value() {
         let elevated: Vec<FixCommand> = FixCommand::examples()
             .into_iter()
             .filter(|command| command.run() == FixRun::Elevated)
@@ -335,8 +383,19 @@ mod tests {
                 FixCommand::ScriptBlockLogging,
                 FixCommand::AuditProcessCreation,
                 FixCommand::AuditCommandLine,
+                FixCommand::LockPolicy { secs: 300 },
+                FixCommand::PasswordLength { chars: 10 },
             ]
         );
+    }
+
+    #[test]
+    fn only_the_lock_policy_needs_a_restart() {
+        let restarts: Vec<FixCommand> = FixCommand::examples()
+            .into_iter()
+            .filter(FixCommand::needs_restart)
+            .collect();
+        assert_eq!(restarts, [FixCommand::LockPolicy { secs: 300 }]);
     }
 
     #[test]
@@ -353,6 +412,37 @@ mod tests {
             FixCommand::LockPolicy { secs: 900 }.steps()[0].args.len(),
             9
         );
+    }
+
+    #[test]
+    fn only_the_password_limit_has_a_control_that_a_fresh_reading_can_clear() {
+        let limited: Vec<(FixCommand, &str)> = FixCommand::examples()
+            .into_iter()
+            .filter_map(|command| Some((command, command.limited_control()?)))
+            .collect();
+        assert_eq!(
+            limited,
+            [(
+                FixCommand::PasswordLength { chars: 10 },
+                "password_min_length"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_reading_that_meets_the_limit_clears_the_command_and_any_other_reading_keeps_it() {
+        // The lock command is never cleared by a reading: its script reads the machine key.
+        let lock = FixCommand::LockPolicy { secs: 300 };
+        assert!(lock.still_needed(&ControlValue::Integer(1)));
+        assert!(lock.still_needed(&ControlValue::Integer(5)));
+        let password = FixCommand::PasswordLength { chars: 10 };
+        // The card showed 8; the rule is 10; the policy is now at 14 or 10.
+        assert!(!password.still_needed(&ControlValue::Integer(14)));
+        assert!(!password.still_needed(&ControlValue::Integer(10)));
+        assert!(password.still_needed(&ControlValue::Integer(9)));
+        assert!(password.still_needed(&ControlValue::from("unknown")));
+        // A command with no limit is never cleared.
+        assert!(FixCommand::AuditProcessCreation.still_needed(&ControlValue::Integer(0)));
     }
 
     #[test]

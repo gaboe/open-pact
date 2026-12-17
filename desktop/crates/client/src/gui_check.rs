@@ -154,6 +154,12 @@ fn gui_check() {
         runner::samples::report_screen_lock_default_saver()
     } else if sample == "why-windows" {
         runner::samples::report_why_windows()
+    } else if sample == "why-lock" {
+        runner::samples::report_why_lock()
+    } else if sample == "why-password" {
+        runner::samples::report_why_password()
+    } else if sample == "why-restart" {
+        runner::samples::report_why_restart()
     } else if sample == "why-policy" {
         runner::samples::report_why_policy()
     } else if sample == "why-pslog" {
@@ -230,7 +236,10 @@ fn gui_check() {
                     // sample that has no button for it.
                     app.system_route = sample == "why-admin";
                     app.last_check = Some(match sample.as_str() {
+                        "why-lock" => runner::samples::why_lock_check(),
+                        "why-password" => runner::samples::why_password_check(),
                         "why-policy" => runner::samples::why_policy_check(),
+                        "why-restart" => runner::samples::why_restart_check(),
                         "why-pslog" => runner::samples::why_pslog_check(),
                         "why-admin" | "why-nobutton" => runner::samples::why_admin_check(),
                         "why-macos" => runner::samples::why_macos_check(),

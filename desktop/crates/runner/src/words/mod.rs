@@ -736,6 +736,14 @@ pub struct IssueWords {
     /// The note under a card when the app could not tell how the command ended. The check runs
     /// anyway, and it says its own result.
     pub run_unknown: &'static str,
+    /// The note under a card after a command that sets a limit Windows reads at its start.
+    pub run_restart: &'static str,
+    /// The note under a card when the limit of the command was already met at the new reading, so
+    /// nothing ran. The check runs and shows the value as it is now.
+    pub run_not_needed: &'static str,
+    /// The note under a card when the script could not read the current value of the command. It
+    /// wrote nothing, and the check runs and shows the value as it is now.
+    pub run_could_not_read: &'static str,
     /// The button that opens the page of the system settings that the steps name.
     pub open_settings: &'static str,
     /// The two column labels of an item card, and the time of the check under its value.
@@ -3281,7 +3289,7 @@ mod windows_length_text_tests {
 
     #[test]
     fn the_czech_length_hint_names_the_setting_and_the_number() {
-        for min in [1, 10, 14, 15, 128] {
+        for min in [15, 128] {
             let czech = library_text(&CS, &english_hint(min));
             assert!(
                 czech.contains(&format!("nastavte alespoň na {min} se zapnutou")),

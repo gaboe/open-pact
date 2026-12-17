@@ -11,6 +11,7 @@
 //! no sleep has `!` in both.
 
 use super::super::super::buckets::Lock;
+use super::super::super::cause::{Cause, PowerSource};
 use super::regtext::RegData;
 
 /// How the computer sleeps. Modern Standby starts when the screen turns off; S3 is the classic sleep.
@@ -126,6 +127,60 @@ pub(crate) fn lock(text: &str, delay: Lock, policy: bool) -> Lock {
         .iter()
         .map(|source| power.source_lock(source, delay, policy))
         .fold(Lock::Seconds(0), Lock::weaker)
+}
+
+/// The cause of the lock of `secs` that the power settings in `text` cause for a user whose sign-in
+/// delay is `delay`: the screen turns off (Modern Standby) or the computer sleeps (S3). No cause when
+/// no source gives that lock. That cannot happen for a lock that `lock` returned with the same inputs,
+/// so the card never shows a sentence that does not fit: a result without a cause gets the steps of
+/// its value.
+pub(crate) fn cause(text: &str, delay: Lock, secs: u64) -> Option<Cause> {
+    let power = Power::parse(text)?;
+    let locks: Vec<Lock> = power
+        .sources
+        .iter()
+        .map(|source| power.source_lock(source, delay, false))
+        .collect();
+    let index = locks.iter().position(|lock| *lock == Lock::Seconds(secs))?;
+    let source = &power.sources[index];
+    let named = named_source(&locks, index);
+    Some(match (power.sleep, source.off()) {
+        (Sleep::ModernStandby, Some(off)) => Cause::ScreenOffLock {
+            off,
+            delay: secs.saturating_sub(off),
+            source: named,
+        },
+        _ => Cause::SleepLock {
+            secs,
+            source: named,
+        },
+    })
+}
+
+/// The power source that the sentence names: the one at `index`, when the sources do not all lock the
+/// same way. The first source is mains power, the second battery.
+fn named_source(locks: &[Lock], index: usize) -> Option<PowerSource> {
+    if locks.iter().all(|lock| *lock == locks[index]) {
+        return None;
+    }
+    Some(if index == 0 {
+        PowerSource::Mains
+    } else {
+        PowerSource::Battery
+    })
+}
+
+/// The power source where the power settings never lock the user, when another source does lock,
+/// for the cause `PowerNeverLocks`. `None` when every source is the same (or `text` is no reading).
+pub(crate) fn never_locks_on(text: &str, delay: Lock, policy: bool) -> Option<PowerSource> {
+    let power = Power::parse(text)?;
+    let locks: Vec<Lock> = power
+        .sources
+        .iter()
+        .map(|source| power.source_lock(source, delay, policy))
+        .collect();
+    let index = locks.iter().position(|lock| *lock == Lock::None)?;
+    named_source(&locks, index)
 }
 
 /// A power setting that the section reads.
@@ -377,6 +432,129 @@ mod tests {
             RegData::Bytes(vec![120, 0, 0, 0]),
         ] {
             assert_eq!(policy(Some(&data)), Policy::Unreadable);
+        }
+    }
+
+    #[test]
+    fn the_cause_names_the_source_that_decides_and_its_screen_off_time() {
+        let text = "s0|240,600,1|300,600,1";
+        // The battery is the weaker: 300 s to the screen off, and 240 s of delay.
+        assert_eq!(
+            cause(text, Lock::Seconds(240), 540),
+            Some(Cause::ScreenOffLock {
+                off: 300,
+                delay: 240,
+                source: Some(PowerSource::Battery),
+            })
+        );
+        // Every time: no delay.
+        assert_eq!(
+            cause(text, EVERY_TIME, 300),
+            Some(Cause::ScreenOffLock {
+                off: 300,
+                delay: 0,
+                source: Some(PowerSource::Battery),
+            })
+        );
+        // The same times on both sources: no source is named.
+        assert_eq!(
+            cause("s0|300,600,1|300,600,1", EVERY_TIME, 300),
+            Some(Cause::ScreenOffLock {
+                off: 300,
+                delay: 0,
+                source: None,
+            })
+        );
+        // Mains power is the weaker one.
+        assert_eq!(
+            cause("s0|600,900,1|300,900,1", EVERY_TIME, 600),
+            Some(Cause::ScreenOffLock {
+                off: 600,
+                delay: 0,
+                source: Some(PowerSource::Mains),
+            })
+        );
+        // The sleep timer that runs out before the display one turns the screen off.
+        assert_eq!(
+            cause("s0|600,120,1", Lock::Seconds(60), 180),
+            Some(Cause::ScreenOffLock {
+                off: 120,
+                delay: 60,
+                source: None,
+            })
+        );
+        // A screen that stays on falls back to the sleep time.
+        assert_eq!(
+            cause("s0|0,240,1", Lock::Seconds(60), 300),
+            Some(Cause::ScreenOffLock {
+                off: 240,
+                delay: 60,
+                source: None,
+            })
+        );
+        // Classic sleep: the sleep time, and the delay does not count.
+        assert_eq!(
+            cause("s3|!,600,1", Lock::Seconds(60), 600),
+            Some(Cause::SleepLock {
+                secs: 600,
+                source: None,
+            })
+        );
+        // The classic sleep of the battery is the longer one: the sentence says so.
+        assert_eq!(
+            cause("s3|!,600,1|!,900,1", EVERY_TIME, 900),
+            Some(Cause::SleepLock {
+                secs: 900,
+                source: Some(PowerSource::Battery),
+            })
+        );
+    }
+
+    #[test]
+    fn the_source_where_nothing_locks_is_named_only_when_the_other_one_locks() {
+        // The reviewer's computer: the mains source asks on wake, the battery does not.
+        assert_eq!(
+            never_locks_on("s3|!,120,1|!,120,0", EVERY_TIME, false),
+            Some(PowerSource::Battery)
+        );
+        assert_eq!(
+            never_locks_on("s3|!,120,0|!,120,1", EVERY_TIME, false),
+            Some(PowerSource::Mains)
+        );
+        // Neither source locks, or there is one source: no name.
+        assert_eq!(
+            never_locks_on("s3|!,120,0|!,120,0", EVERY_TIME, false),
+            None
+        );
+        assert_eq!(never_locks_on("s3|!,120,0", EVERY_TIME, false), None);
+        assert_eq!(never_locks_on("soon", EVERY_TIME, false), None);
+        // A machine limit that locks Modern Standby when the screen turns off lifts the source.
+        assert_eq!(
+            never_locks_on("s0|120,900,0|0,0,0", EVERY_TIME, true),
+            Some(PowerSource::Battery)
+        );
+    }
+
+    #[test]
+    fn no_source_gives_no_cause_and_a_lock_that_the_count_returned_always_has_one() {
+        // A lock that no source gives, text that is no reading, and a computer with no sleep.
+        assert_eq!(cause("s0|240,600,1", Lock::Seconds(240), 999), None);
+        assert_eq!(cause("soon", EVERY_TIME, 300), None);
+        assert_eq!(cause("none|!,!,1", EVERY_TIME, 300), None);
+        // The count and the cause read the same sources: a lock in seconds has a cause.
+        for text in [
+            "s0|240,600,1|300,600,1",
+            "s0|180,600,1|900,900,1",
+            "s0|0,240,1",
+            "s0|600,120,1",
+            "s3|!,600,1",
+            "s3|!,600,1|!,900,1",
+        ] {
+            for delay in [EVERY_TIME, Lock::Seconds(60), Lock::Seconds(600)] {
+                if let Lock::Seconds(secs) = lock(text, delay) {
+                    assert!(cause(text, delay, secs).is_some(), "{text} {delay:?}");
+                }
+            }
         }
     }
 

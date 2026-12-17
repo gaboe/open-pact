@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_config::DeviceConfig;
 
-pub use cause::{Cause, Pane};
+pub use cause::{Cause, Pane, PowerSource};
 pub use fix_command::{FixCommand, FixRun, Step, Tool, commands_text};
 pub use hints::{
     Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring,
@@ -391,7 +391,7 @@ const WINDOWS: Registry = &[
     ("log_cleared", reading!(windows::log_cleared)),
     (
         "password_min_length",
-        ignore_input!(windows::password_min_length),
+        reading!(windows::password_min_length),
     ),
 ];
 
@@ -552,7 +552,9 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("remote_wipe", common::not_applicable),
         ("powershell_logging", || windows::powershell_logging().value),
         ("log_cleared", || windows::log_cleared().value),
-        ("password_min_length", windows::password_min_length),
+        ("password_min_length", || {
+            windows::password_min_length().value
+        }),
     ];
     match os {
         Os::Macos => MACOS,
@@ -568,6 +570,26 @@ pub fn read_process_audit() -> (ControlValue, Vec<Cause>) {
     windows::forget();
     let reading = windows::process_audit();
     (reading.value, reading.causes)
+}
+
+/// The value of control `id` on this computer now, read as the check reads it, and sent nowhere. Only the
+/// controls of `FixCommand::limited_control` on Windows have a reading; any other control, any other
+/// system and a failed read give `None`.
+pub fn read_now(id: &str) -> Option<ControlValue> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::forget();
+        match id {
+            "screen_lock" => Some(windows::screen_lock_minutes().value),
+            "password_min_length" => Some(windows::password_min_length().value),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 /// A check that waits for a system tool for seconds. It starts first, on a thread of its own.

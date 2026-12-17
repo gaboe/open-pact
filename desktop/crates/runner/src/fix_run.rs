@@ -12,7 +12,8 @@ use crate::update::{
     windows_system_folder,
 };
 use crate::{CommandLog, End, Runner};
-use open_pact_client::{FixCommand, FixRun, Step, Tool};
+use open_pact_client::{FixCommand, FixRun, Tool};
+use open_pact_core::ControlValue;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,8 +23,14 @@ const PROMPT_TIME: Duration = Duration::from_secs(300);
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ran {
-    /// Every step ended with 0.
+    /// Every step ended with 0, and a step wrote.
     Done,
+    /// Every command of the script found its setting already as strict as the rule, so the script
+    /// wrote nothing and ended with `NOTHING_WRITTEN`. No restart is due.
+    NothingWritten,
+    /// The script could not read the current value of its one guarded command, so it wrote nothing
+    /// and ended with `COULD_NOT_READ`. The window says so and checks again.
+    CouldNotRead,
     /// The owner closed the administrator prompt: nothing was changed.
     Cancelled,
     /// The script ended with this code. A step before the failing one may have changed the system.
@@ -35,32 +42,105 @@ pub enum Ran {
 }
 
 /// The program file of a tool that the app runs, in the system folder. `None` for every other
-/// tool: the first slice runs only the registry and the audit policy.
+/// tool: the app runs only the registry, the audit policy and the account policy of `net.exe`.
 fn windows_file(tool: Tool) -> Option<&'static str> {
     match tool {
         Tool::Reg => Some("reg.exe"),
         Tool::Auditpol => Some("auditpol.exe"),
+        Tool::Net => Some("net.exe"),
         _ => None,
     }
 }
 
-/// The PowerShell script that runs `steps` in order. A step that ends with a code other than 0
-/// ends the script with that code. The script ends with 0 when every step passed.
-fn windows_script(folder: &str, steps: &[Step]) -> Result<String, String> {
-    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
-    for step in steps {
-        let Some(file) = windows_file(step.tool) else {
-            return Err("This command does not run in the app.".to_owned());
-        };
-        script.push_str(&format!(
-            "& {}",
-            powershell_literal(&windows_program_in(folder, file))
-        ));
-        for arg in &step.args {
-            script.push(' ');
-            script.push_str(&powershell_literal(arg));
+/// The exit code of a script that wrote nothing because every guarded command found its setting
+/// already as strict as the rule. The tools of the steps end with 0, 1 or 2, so 200 is no code of
+/// theirs. A script that mixes a guarded command that skipped with another command that wrote ends
+/// with 0, so the restart note of the lock may show for a skipped lock; no card holds both.
+pub const NOTHING_WRITTEN: i32 = 200;
+
+/// The exit code of a script that stopped before its write because it could not read the current
+/// value of its guarded command. A failed read is never a missing value: a missing key or value
+/// is read as `$null` and the step runs. Only a card with one guarded command gets this code, so
+/// no step ran before the read and the notice that nothing was changed is true.
+pub const COULD_NOT_READ: i32 = 201;
+
+/// The script lines that put the minimum password length of this computer in `$min`. A call that
+/// fails, or a script that cannot compile it, ends the script with `COULD_NOT_READ`.
+fn password_read() -> String {
+    format!(
+        "$min = try {{\nAdd-Type -Namespace OpenPact -Name Modals -MemberDefinition '[DllImport(\"netapi32.dll\")] public static extern int NetUserModalsGet([MarshalAs(UnmanagedType.LPWStr)] string server, int level, out IntPtr buffer); [DllImport(\"netapi32.dll\")] public static extern int NetApiBufferFree(IntPtr buffer);'\n$buffer = [IntPtr]::Zero\nif ([OpenPact.Modals]::NetUserModalsGet($null, 0, [ref]$buffer) -ne 0) {{ throw 'NetUserModalsGet failed' }}\n$length = [Runtime.InteropServices.Marshal]::ReadInt32($buffer)\n[void][OpenPact.Modals]::NetApiBufferFree($buffer)\n$length\n}} catch {{ exit {COULD_NOT_READ} }}"
+    )
+}
+
+/// The script lines that put the inactivity limit of this computer in `$now`. A missing key or
+/// value gives `$null`, which runs the step. A read that fails ends the script with `COULD_NOT_READ`.
+fn lock_read() -> String {
+    format!(
+        "$now = $null\ntry {{\n$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System')\nif ($null -ne $key) {{ $now = $key.GetValue('InactivityTimeoutSecs'); $key.Close() }}\n}} catch {{ exit {COULD_NOT_READ} }}"
+    )
+}
+
+/// The lines that read the setting of a guarded command, and the condition under which its steps
+/// run. The script reads the setting itself, with no text of a language, because the reading that
+/// the window made came before the administrator prompt and the setting may have changed while it
+/// was open. A missing value, a value that is no number, or one that falls short of the rule runs
+/// the steps. A read that fails writes nothing.
+fn guard(command: &FixCommand) -> Option<(String, String)> {
+    match command {
+        // The inactivity limit of the machine: 0 and a missing value are no limit.
+        FixCommand::LockPolicy { secs } => Some((
+            lock_read(),
+            format!("($now -isnot [int]) -or ($now -le 0) -or ($now -gt {secs})"),
+        )),
+        // The minimum length of the local accounts: the field `usrmod0_min_passwd_len` that
+        // NetUserModalsGet gives at level 0, the same call that the check reads. ADSI has no such
+        // property on a computer, and `net accounts` prints a text of the language of the system.
+        FixCommand::PasswordLength { chars } => {
+            Some((password_read(), format!("$min -lt {chars}")))
         }
-        script.push_str("\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n");
+        _ => None,
+    }
+}
+
+/// The PowerShell script that runs the steps of `commands` in order. A step that ends with a code
+/// other than 0 ends the script with that code. The script ends with 0 when every step passed. A
+/// command with a limit runs only when the setting that it raises is missing, 0 or looser than the
+/// new value (see `guard`), so a stricter value that another hand set stays. When every command
+/// was guarded and skipped, the script ends with `NOTHING_WRITTEN`.
+fn windows_script(folder: &str, commands: &[FixCommand]) -> Result<String, String> {
+    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
+    let tracks = commands.iter().any(|command| guard(command).is_some());
+    if tracks {
+        script.push_str("$wrote = $false\n");
+    }
+    for command in commands {
+        let guarded = guard(command);
+        if let Some((read, condition)) = &guarded {
+            script.push_str(&format!("{read}\nif ({condition}) {{\n"));
+        }
+        for step in command.steps() {
+            let Some(file) = windows_file(step.tool) else {
+                return Err("This command does not run in the app.".to_owned());
+            };
+            script.push_str(&format!(
+                "& {}",
+                powershell_literal(&windows_program_in(folder, file))
+            ));
+            for arg in &step.args {
+                script.push(' ');
+                script.push_str(&powershell_literal(arg));
+            }
+            script.push_str("\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n");
+        }
+        if tracks {
+            script.push_str("$wrote = $true\n");
+        }
+        if guarded.is_some() {
+            script.push_str("}\n");
+        }
+    }
+    if tracks {
+        script.push_str(&format!("if (-not $wrote) {{ exit {NOTHING_WRITTEN} }}\n"));
     }
     script.push_str("exit 0");
     Ok(script)
@@ -87,8 +167,7 @@ fn elevated_fix_in(folder: &str, commands: &[FixCommand]) -> Result<Invocation, 
             "This command runs only when you copy it into an administrator terminal.".to_owned(),
         );
     }
-    let steps: Vec<Step> = commands.iter().flat_map(FixCommand::steps).collect();
-    let script = windows_script(folder, &steps)?;
+    let script = windows_script(folder, commands)?;
     let arguments = format!(
         "'-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({}))",
         powershell_literal(&script)
@@ -120,7 +199,32 @@ pub fn ran_from(log: CommandLog) -> Ran {
     if log.stderr.contains(ELEVATED_NO_EXIT_CODE) {
         return Ran::Unknown;
     }
-    log.exit.map_or(Ran::Unknown, Ran::Failed)
+    match log.exit {
+        Some(NOTHING_WRITTEN) => Ran::NothingWritten,
+        Some(COULD_NOT_READ) => Ran::CouldNotRead,
+        Some(code) => Ran::Failed(code),
+        None => Ran::Unknown,
+    }
+}
+
+/// The commands of a card that the value of this computer now still calls for. A command that raises
+/// a limit is left out when `read` gives the value of its control and that value already meets the
+/// limit: a card that was shown some time ago must not lower what another hand made stricter since.
+/// A value that cannot be read leaves the command in.
+pub fn still_needed(
+    commands: &[FixCommand],
+    read: impl Fn(&str) -> Option<ControlValue>,
+) -> Vec<FixCommand> {
+    commands
+        .iter()
+        .filter(|command| {
+            command
+                .limited_control()
+                .and_then(&read)
+                .is_none_or(|fresh| command.still_needed(&fresh))
+        })
+        .copied()
+        .collect()
 }
 
 /// Runs `commands` as an administrator and waits for the end. The window runs the check after it.
@@ -159,8 +263,7 @@ mod tests {
     const SYSTEM: &str = r"C:\Windows\System32";
 
     fn script_of(commands: &[FixCommand]) -> String {
-        let steps: Vec<Step> = commands.iter().flat_map(FixCommand::steps).collect();
-        windows_script(SYSTEM, &steps).unwrap()
+        windows_script(SYSTEM, commands).unwrap()
     }
 
     fn log(exit: Option<i32>, stderr: &str, end: End) -> CommandLog {
@@ -181,6 +284,149 @@ mod tests {
              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\
              exit 0"
         );
+    }
+
+    #[test]
+    fn the_script_of_the_lock_command_writes_the_inactivity_limit_in_seconds() {
+        assert_eq!(
+            script_of(&[FixCommand::LockPolicy { secs: 300 }]),
+            "$ErrorActionPreference = 'Stop'\n\
+             $wrote = $false\n\
+             $now = $null\n\
+             try {\n\
+             $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System')\n\
+             if ($null -ne $key) { $now = $key.GetValue('InactivityTimeoutSecs'); $key.Close() }\n\
+             } catch { exit 201 }\n\
+             if (($now -isnot [int]) -or ($now -le 0) -or ($now -gt 300)) {\n\
+             & 'C:\\Windows\\System32\\reg.exe' 'add' 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' '/v' 'InactivityTimeoutSecs' '/t' 'REG_DWORD' '/d' '300' '/f'\n\
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\
+             $wrote = $true\n\
+             }\n\
+             if (-not $wrote) { exit 200 }\n\
+             exit 0"
+        );
+    }
+
+    #[test]
+    fn a_fresh_reading_that_meets_the_limit_leaves_the_command_out() {
+        let read = |value: ControlValue| move |_: &str| Some(value.clone());
+        let lock = FixCommand::LockPolicy { secs: 300 };
+        let password = FixCommand::PasswordLength { chars: 10 };
+        // The card showed 8 characters. Since then another hand made it stricter.
+        assert!(still_needed(&[password], read(ControlValue::Integer(14))).is_empty());
+        assert!(still_needed(&[password], read(ControlValue::Integer(10))).is_empty());
+        // Still short: the command stays.
+        assert_eq!(
+            still_needed(&[password], read(ControlValue::Integer(9))),
+            [password]
+        );
+        // A value that cannot be read leaves the command in; a command with no limit always runs.
+        assert_eq!(still_needed(&[password], |_: &str| None), [password]);
+        assert_eq!(
+            still_needed(&[password], read(ControlValue::from("unknown"))),
+            [password]
+        );
+        // The lock command has no reading to clear it, whatever the lock of the check says: the
+        // lock of the check can come from a screen saver of one account, and the script of the
+        // command reads the machine key itself.
+        for value in [ControlValue::Integer(1), ControlValue::Integer(5)] {
+            assert_eq!(still_needed(&[lock], read(value)), [lock]);
+        }
+        let audit = FixCommand::AuditProcessCreation;
+        assert_eq!(
+            still_needed(&[audit], read(ControlValue::Integer(99))),
+            [audit]
+        );
+        // One of two commands is left out.
+        assert_eq!(
+            still_needed(&[audit, password], read(ControlValue::Integer(14))),
+            [audit]
+        );
+    }
+
+    #[test]
+    fn the_lock_command_asks_the_registry_for_the_current_value_by_the_registry_api_and_not_by_text()
+     {
+        let script = script_of(&[FixCommand::LockPolicy { secs: 900 }]);
+        assert!(
+            script.contains(
+                "OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System')"
+            ),
+            "{script}"
+        );
+        assert!(script.contains("($now -gt 900)"), "{script}");
+        // The write sits inside the guard, and the guard closes before the end.
+        let guard = script.find("if (($now").unwrap();
+        let write = script.find("reg.exe").unwrap();
+        assert!(
+            guard < write
+                && script
+                    .find("}\nif (-not $wrote)")
+                    .is_some_and(|end| write < end)
+        );
+    }
+
+    #[test]
+    fn the_script_of_the_password_command_reads_the_minimum_itself_and_runs_net_exe_only_for_a_lower_one()
+     {
+        let script = script_of(&[FixCommand::PasswordLength { chars: 10 }]);
+        // The same call as the check, no text of a language: NetUserModalsGet at level 0.
+        assert!(
+            script.contains("NetUserModalsGet($null, 0, [ref]$buffer)"),
+            "{script}"
+        );
+        assert!(!script.contains("net.exe' 'accounts'\n"), "{script}");
+        let expected_tail = "if ($min -lt 10) {\n\
+             & 'C:\\Windows\\System32\\net.exe' 'accounts' '/minpwlen:10'\n\
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\
+             $wrote = $true\n\
+             }\n\
+             if (-not $wrote) { exit 200 }\n\
+             exit 0";
+        assert!(script.ends_with(expected_tail), "{script}");
+        assert!(
+            script.starts_with("$ErrorActionPreference = 'Stop'\n$wrote = $false\n$min = try {\n"),
+            "{script}"
+        );
+        // A read that fails or cannot compile ends the script before the write.
+        assert!(
+            script.contains("} catch { exit 201 }\nif ($min -lt 10) {"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_script_that_wrote_nothing_ends_with_its_own_code_and_the_client_names_it() {
+        // The two guarded scripts end with 200 when they skip; a card with no guard never does.
+        for command in [
+            FixCommand::LockPolicy { secs: 300 },
+            FixCommand::PasswordLength { chars: 10 },
+        ] {
+            assert!(
+                script_of(&[command]).contains("if (-not $wrote) { exit 200 }\nexit 0"),
+                "{command:?}"
+            );
+        }
+        assert!(!script_of(&[FixCommand::ScriptBlockLogging]).contains("200"));
+        assert_eq!(NOTHING_WRITTEN, 200);
+        assert_eq!(
+            ran_from(log(Some(NOTHING_WRITTEN), "", End::Ended)),
+            Ran::NothingWritten
+        );
+        assert_eq!(COULD_NOT_READ, 201);
+        assert_eq!(
+            ran_from(log(Some(COULD_NOT_READ), "", End::Ended)),
+            Ran::CouldNotRead
+        );
+        // A card with an unguarded command always counts it as written.
+        let mixed = script_of(&[
+            FixCommand::AuditProcessCreation,
+            FixCommand::LockPolicy { secs: 300 },
+        ]);
+        assert!(mixed.contains("$wrote = $true\n"), "{mixed}");
+        let audit = mixed.find("auditpol.exe").unwrap();
+        let first_write = mixed.find("$wrote = $true").unwrap();
+        assert!(first_write > audit, "{mixed}");
     }
 
     #[test]
@@ -208,7 +454,7 @@ mod tests {
             FixCommand::Gatekeeper,
         ] {
             assert!(
-                windows_script(SYSTEM, &command.steps()).is_err(),
+                windows_script(SYSTEM, &[command]).is_err(),
                 "{command:?}"
             );
         }

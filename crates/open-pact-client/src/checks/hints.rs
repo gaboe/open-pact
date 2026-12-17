@@ -199,19 +199,9 @@ fn implied_causes(check: &str, value: &str, os: Os) -> Vec<Cause> {
         ("powershell_logging", "off") => vec![Cause::ScriptBlockLoggingNotSet],
         // The profile is not known, and every profile has the same steps.
         ("firewall", "off") => vec![Cause::FirewallPublicOff],
+        ("password_min_length", _) => password_minimum_causes(value),
         _ => Vec::new(),
     }
-}
-
-/// Whether `value`, the length that the reader measured, is lower than `required`: only then a step
-/// that sets `required` raises the minimum of the computer. A length that is no
-/// number sets nothing, except `none`, which is no minimum.
-fn raises(value: &str, required: i32) -> bool {
-    let current = match value {
-        "none" => Some(0),
-        other => other.parse::<i64>().ok(),
-    };
-    current.is_some_and(|current| current < i64::from(required))
 }
 
 fn fix(steps: &'static str, pane: Option<Pane>, command: Option<FixCommand>) -> Option<Fix> {
@@ -226,13 +216,28 @@ fn fix(steps: &'static str, pane: Option<Pane>, command: Option<FixCommand>) -> 
 fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) -> Option<Fix> {
     match (check, os, cause) {
         (_, Os::Windows, Cause::NeedsAdmin) => Some(Cow::Borrowed(NEEDS_ADMIN_STEPS).into()),
+        ("password_min_length", Os::Windows, Cause::PasswordMinimum { chars }) => {
+            Some(windows_length_fix(*chars, required))
+        }
+        // The limit is written but Windows has not read it. A restart ends it when the written limit
+        // is one the manifest accepts; else the next cause gives the steps that write a fitting one.
+        ("screen_lock", Os::Windows, Cause::LockPolicyAfterRestart { secs })
+            if lock_limit_minutes(required)
+                .is_none_or(|minutes| *secs <= u64::from(lock_secs(minutes))) =>
+        {
+            fix(RESTART_FOR_LIMIT_STEPS, None, None)
+        }
         ("screen_lock", Os::Windows, Cause::LockPolicy { .. }) => {
             let limit = lock_limit_minutes(required);
             Some(Fix {
                 steps: match limit {
-                    Some(minutes) => Cow::Owned(format!(
-                        "A policy locks this computer, so the screen saver does not count. Ask IT to set the policy to {minutes} min or less, or set it as an administrator with the command below."
-                    )),
+                    Some(minutes) => {
+                        let mut steps = format!(
+                            "A policy locks this computer, so the screen saver does not count. Ask IT to set the policy to {minutes} min or less, or set it as an administrator with the command below."
+                        );
+                        push_longest_line(&mut steps, minutes);
+                        Cow::Owned(steps)
+                    }
                     None => Cow::Borrowed(
                         "A policy locks this computer, so the screen saver does not count. Ask IT to shorten the time that the policy allows.",
                     ),
@@ -240,23 +245,25 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 pane: None,
                 commands: limit
                     .map(|minutes| FixCommand::LockPolicy {
-                        secs: minutes.saturating_mul(60),
+                        secs: lock_secs(minutes),
                     })
                     .into_iter()
                     .collect(),
             })
         }
-        ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(Fix {
-            steps: match lock_limit_minutes(required) {
-                Some(minutes) => Cow::Owned(format!(
-                    "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {minutes} min or less, and 'On resume, display logon screen' turned on."
-                )),
-                None => Cow::Borrowed(
+        ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(match lock_limit_minutes(required) {
+            Some(minutes) => {
+                let mut fix = windows_lock_fix(minutes, required, false);
+                fix.steps = Cow::Owned(format!("{}\n{LOCK_ASK_IT_STEP}", fix.steps));
+                fix
+            }
+            None => Fix {
+                steps: Cow::Borrowed(
                     "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy so that the screen locks after the longest time that IT allows, or less.",
                 ),
+                pane: None,
+                commands: Vec::new(),
             },
-            pane: None,
-            commands: Vec::new(),
         }),
         (
             "screen_lock",
@@ -266,11 +273,18 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             | Cause::SaverNotSecure
             | Cause::SaverNeverStarts
             | Cause::SaverWait { .. }
-            | Cause::SaverFileMissing,
-        ) => Some(Fix {
-            steps: windows_saver_steps(required),
-            pane: Some(Pane::WindowsScreenSaver),
-            commands: Vec::new(),
+            | Cause::SaverFileMissing
+            | Cause::ScreenOffLock { .. }
+            | Cause::SleepLock { .. }
+            // A record of an older client names the lock time only: it gets the same fix.
+            | Cause::LockAfter { .. },
+        ) => Some(match lock_limit_minutes(required) {
+            Some(minutes) => windows_lock_fix(minutes, required, true),
+            None => Fix {
+                steps: windows_saver_steps(required),
+                pane: Some(Pane::WindowsScreenSaver),
+                commands: Vec::new(),
+            },
         }),
         (
             _,
@@ -763,11 +777,63 @@ fn linux_lock_pane(desktop: &str) -> Option<Pane> {
         .then_some(Pane::KdeScreenLocking)
 }
 
+/// The seconds of a manifest limit in minutes, as the policy takes them: at most 599 940 (166 h 39 min,
+/// which is 9999 min).
+fn lock_secs(minutes: u32) -> u32 {
+    minutes.saturating_mul(60).min(599_940)
+}
+
+/// Adds a line that says what the command writes when the manifest asks for more minutes than
+/// Windows takes (`lock_secs`). Adds nothing at or below the longest time.
+fn push_longest_line(steps: &mut String, asked: u32) {
+    let written = lock_secs(asked) / 60;
+    if asked > written {
+        steps.push('\n');
+        steps.push_str(&format!(
+            "The longest time that Windows accepts is {written} min, so the command writes that."
+        ));
+    }
+}
+
+/// The fix of a Windows screen lock when the manifest sets a limit: the limit line, and the command that
+/// sets it. With `saver`, also the screen saver steps for a user without administrator rights, which
+/// the card then opens.
+fn windows_lock_fix(asked: u32, required: Option<&Accepted>, saver: bool) -> Fix {
+    // The first line names the minutes that the manifest asks for and the minutes that the command
+    // writes. They differ only above the longest time that Windows takes.
+    let secs = lock_secs(asked);
+    let minutes = secs / 60;
+    let mut steps = format!(
+        "This computer must lock after {asked} min or less. Run the command below as an administrator. Windows then locks after {minutes} min without input, and also when the screen turns off. It applies to every user of this computer. Restart the computer after it."
+    );
+    push_longest_line(&mut steps, asked);
+    if saver {
+        steps.push('\n');
+        steps.push_str("Without administrator rights, use the screen saver instead.");
+        steps.push('\n');
+        steps.push_str(&windows_saver_steps(required));
+    }
+    Fix {
+        steps: Cow::Owned(steps),
+        pane: saver.then_some(Pane::WindowsScreenSaver),
+        commands: vec![FixCommand::LockPolicy { secs }],
+    }
+}
+
+/// The steps of a lock limit that is written and that Windows reads at its next start.
+const RESTART_FOR_LIMIT_STEPS: &str = "The lock limit is set, but Windows counts it only after a restart. Restart the computer, then check again.";
+
+/// The line beside the command when a policy sets the screen saver of the user: the screen saver
+/// cannot be the way out, so a user without administrator rights asks IT.
+const LOCK_ASK_IT_STEP: &str = "Without administrator rights, ask IT: a policy sets the screen saver, so you cannot change it in the settings.";
+
 /// The steps that set the Windows screen saver: the setting that the check reads.
 fn windows_saver_steps(required: Option<&Accepted>) -> Cow<'static, str> {
     match lock_limit_minutes(required) {
+        // The same minutes as the command: the dialog takes at most 9999 too.
         Some(minutes) => Cow::Owned(format!(
-            "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {minutes} min or less. Turn on 'On resume, display logon screen'. Select OK."
+            "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {} min or less. Turn on 'On resume, display logon screen'. Select OK.",
+            lock_secs(minutes) / 60
         )),
         None => Cow::Borrowed(
             "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to the longest time that IT allows, or less. Turn on 'On resume, display logon screen'. Select OK.",
@@ -854,11 +920,15 @@ fn lock_limit_minutes(required: Option<&Accepted>) -> Option<u32> {
     }
 }
 
+/// The steps of a Windows password length with no requirement to set: the rule is the computer's.
+const WINDOWS_LENGTH_ASK_STEPS: &str =
+    "This is a rule of this computer, not your password. Ask whoever manages this computer.";
+
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
-/// a limit that Local Security Policy takes, or one that
-/// Windows does not allow. Without a required minimum, it gives no steps. The caller passes a
-/// minimum only when the measured length is below it (see `raises`), so a minimum of zero or less
-/// never reaches this text.
+/// a limit that Local Security Policy takes, or one that Windows does not allow. Without a required
+/// minimum, it gives only the ask-whoever-manages-it text. The caller passes a minimum only when the
+/// measured length is below it (see `windows_length_fix`), so a minimum of zero or less never reaches
+/// this text.
 fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     match required {
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
@@ -868,11 +938,64 @@ fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
         Some(Accepted::Min(_)) => Cow::Borrowed(
             "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",
         ),
-        _ => Cow::Borrowed(
-            "This is a rule of this computer, not your password. Ask whoever manages this computer.",
-        ),
+        _ => Cow::Borrowed(WINDOWS_LENGTH_ASK_STEPS),
     }
 }
+/// The cause of a measured minimum password length: `none` is 0 characters, and a number is the
+/// number. Any other text, such as `unknown`, has no cause.
+pub(super) fn password_minimum_causes(text: &str) -> Vec<Cause> {
+    let chars = match text {
+        "none" => 0,
+        other => match other.parse::<u32>() {
+            Ok(chars) => chars,
+            Err(_) => return Vec::new(),
+        },
+    };
+    vec![Cause::PasswordMinimum { chars }]
+}
+
+/// The line of the Windows password length that says what the rule covers. It is shown beside the
+/// steps of a length that the command does not set, and beside the steps of one that it sets.
+const PASSWORD_SCOPE_STEP: &str = "The rule covers only local accounts. It does not apply to the password of a Microsoft account or to a Windows Hello PIN, and this check does not read them.";
+
+/// The fix of a Windows password length that is below the requirement. For 1 to 14 characters the
+/// command sets the requirement; for 15 to 128 the steps name the setting; above that the text says
+/// that Windows allows no more. Without a requirement that the measure falls short of, no command.
+fn windows_length_fix(chars: u32, required: Option<&Accepted>) -> Fix {
+    let minimum = match required {
+        Some(Accepted::Min(limit)) if i64::from(chars) < i64::from(limit.min) => Some(limit.min),
+        _ => None,
+    };
+    match minimum {
+        Some(min) if (1..=14).contains(&min) => Fix {
+            steps: Cow::Owned(
+                [
+                    format!("This is a rule of this computer, not your password. Run the command below as an administrator: it sets the minimum password length of local accounts to {min}."),
+                    "Your current password stays valid. The minimum counts when a local account gets a new password.".to_owned(),
+                    PASSWORD_SCOPE_STEP.to_owned(),
+                    "If this check fails again later, a policy of an organization sets the minimum. Ask whoever manages this computer.".to_owned(),
+                ]
+                .join("\n"),
+            ),
+            pane: None,
+            commands: u8::try_from(min)
+                .map(|chars| FixCommand::PasswordLength { chars })
+                .into_iter()
+                .collect(),
+        },
+        Some(min) if min <= 128 => Fix {
+            steps: Cow::Owned(format!("{}\n{PASSWORD_SCOPE_STEP}", windows_length_hint(required))),
+            pane: None,
+            commands: Vec::new(),
+        },
+        _ => Fix {
+            steps: windows_length_hint(required.filter(|_| minimum.is_some())),
+            pane: None,
+            commands: Vec::new(),
+        },
+    }
+}
+
 /// Whether `value` is one that the control does not accept in general. A control that is not listed
 /// has nothing to fix.
 fn failing(check: &str, value: &str) -> bool {
@@ -898,14 +1021,6 @@ fn fix_hint_version(
     version: u32,
     required: Option<&Accepted>,
 ) -> Option<Cow<'static, str>> {
-    // The Windows length text names the number that the manifest requires, so it is built, not a constant.
-    if check == "password_min_length" && os == Os::Windows && value != "unknown" {
-        let raising = required.filter(|required| match required {
-            Accepted::Min(limit) => raises(value, limit.min),
-            _ => false,
-        });
-        return Some(windows_length_hint(raising));
-    }
     if check == "screen_lock" && os == Os::Windows && failing(check, value) && value != "unknown" {
         return Some(windows_saver_steps(required));
     }
@@ -1028,6 +1143,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("password_min_length", Os::Macos) => Some(
             "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
+        ("password_min_length", Os::Windows) => Some(WINDOWS_LENGTH_ASK_STEPS),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
@@ -1551,14 +1667,27 @@ mod tests {
         })
     }
 
+    /// The steps of the Windows password length for a result with no causes: the text of the value
+    /// gives its cause (`implied_causes`), as it does for a claim or a check of an older client.
+    fn windows_length_steps(value: &str, required: Option<&Accepted>) -> Cow<'static, str> {
+        fix_for_rule(
+            "builtin:password_min_length@1",
+            "password_min_length",
+            value,
+            Os::Windows,
+            required,
+            &[],
+        )
+        .unwrap()
+        .steps
+    }
+
     #[test]
     fn the_password_length_hints_name_no_control_of_an_app() {
         let mut hints = vec![fix_hint("password_min_length", "4", Os::Macos).unwrap()];
         for min in [None, Some(10), Some(14), Some(15), Some(128), Some(129)] {
             let required = min.map(minimum);
-            hints.push(
-                fix_hint_for("password_min_length", "4", Os::Windows, required.as_ref()).unwrap(),
-            );
+            hints.push(windows_length_steps("4", required.as_ref()));
         }
         for hint in hints {
             for word in [
@@ -1581,15 +1710,9 @@ mod tests {
     fn the_windows_length_hint_is_one_instruction_picked_by_the_minimum() {
         let hint = |min: Option<i32>| {
             let required = min.map(minimum);
-            fix_hint_for(
-                "password_min_length",
-                "none",
-                Os::Windows,
-                required.as_ref(),
-            )
-            .unwrap()
+            windows_length_steps("none", required.as_ref())
         };
-        for min in [1, 10, 14, 15, 128] {
+        for min in [15, 128] {
             let text = hint(Some(min));
             assert!(
                 text.contains(&format!("set it to at least {min},")),
@@ -1640,7 +1763,10 @@ mod tests {
         let required = max(5);
         let fix = windows_fix(Some(&required), "none", &[Cause::SaverNone]).unwrap();
         assert_eq!(fix.pane, Some(Pane::WindowsScreenSaver));
-        assert_eq!(fix.command_text(), None);
+        assert_eq!(
+            fix.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 300 }]
+        );
         assert!(
             fix.steps
                 .contains("Settings > Personalization > Lock screen > Screen saver"),
@@ -1657,6 +1783,182 @@ mod tests {
             !plain.steps.contains("If you've been away"),
             "{}",
             plain.steps
+        );
+    }
+
+    #[test]
+    fn every_failing_windows_lock_cause_with_a_limit_gives_exactly_the_one_command() {
+        let required = max(5);
+        let causes = [
+            Cause::LockPolicy { secs: 1200 },
+            Cause::SaverByPolicy,
+            Cause::SaverNone,
+            Cause::SaverOff,
+            Cause::SaverNotSecure,
+            Cause::SaverNeverStarts,
+            Cause::SaverWait { secs: 1200 },
+            Cause::SaverFileMissing,
+            Cause::ScreenOffLock {
+                off: 240,
+                delay: 240,
+                source: None,
+            },
+            Cause::SleepLock {
+                secs: 1200,
+                source: Some(crate::checks::PowerSource::Battery),
+            },
+            // A record of an older client names the time only: it gets the same button.
+            Cause::LockAfter { secs: 1200 },
+        ];
+        for cause in causes {
+            let fix = windows_fix(Some(&required), "gt_15min", std::slice::from_ref(&cause))
+                .unwrap_or_else(|| panic!("{cause:?}"));
+            assert_eq!(
+                fix.commands,
+                [crate::checks::FixCommand::LockPolicy { secs: 300 }],
+                "{cause:?}"
+            );
+            // Without a limit in the manifest there is no number to set, so no command.
+            let free = windows_fix(None, "gt_15min", std::slice::from_ref(&cause)).unwrap();
+            assert!(free.commands.is_empty(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_windows_does_not_take_is_cut_to_what_it_takes() {
+        assert_eq!(lock_secs(5), 300);
+        assert_eq!(lock_secs(9999), 599_940);
+        let huge = max(i32::MAX);
+        let fix =
+            windows_fix(Some(&huge), "gt_15min", &[Cause::LockPolicy { secs: 1200 }]).unwrap();
+        assert_eq!(
+            fix.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 599_940 }]
+        );
+        // The steps name the requirement as the manifest has it, and say what the button writes.
+        assert!(
+            fix.steps
+                .contains("set the policy to 2147483647 min or less"),
+            "{}",
+            fix.steps
+        );
+        assert!(
+            fix.steps.contains(
+                "The longest time that Windows accepts is 9999 min, so the command writes that."
+            ),
+            "{}",
+            fix.steps
+        );
+        let exact = max(10_000);
+        let cut = windows_fix(Some(&exact), "none", &[Cause::SaverNone]).unwrap();
+        assert!(
+            cut.steps.contains("lock after 10000 min or less"),
+            "{}",
+            cut.steps
+        );
+        assert!(
+            cut.steps
+                .contains("Windows then locks after 9999 min without input"),
+            "{}",
+            cut.steps
+        );
+        assert!(
+            cut.steps.contains("is 9999 min, so the command writes"),
+            "{}",
+            cut.steps
+        );
+        // At the longest time itself, or below it, the line is not added.
+        for fitting in [max(9999), max(5)] {
+            let fit = windows_fix(Some(&fitting), "none", &[Cause::SaverNone]).unwrap();
+            assert!(
+                !fit.steps.contains("longest time that Windows accepts"),
+                "{}",
+                fit.steps
+            );
+        }
+        assert_eq!(
+            cut.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 599_940 }]
+        );
+        let none = windows_fix(Some(&huge), "none", &[Cause::SaverNone]).unwrap();
+        assert!(
+            none.steps.contains("lock after 2147483647 min or less"),
+            "{}",
+            none.steps
+        );
+        assert!(
+            none.steps.contains("locks after 9999 min"),
+            "{}",
+            none.steps
+        );
+    }
+
+    #[test]
+    fn a_limit_that_is_written_and_not_read_yet_asks_for_a_restart_and_no_command() {
+        let required = max(5);
+        // The written limit fits the manifest: only a restart is missing.
+        let fix = windows_fix(
+            Some(&required),
+            "none",
+            &[
+                Cause::LockPolicyAfterRestart { secs: 300 },
+                Cause::SaverNone,
+            ],
+        )
+        .unwrap();
+        assert!(fix.steps.contains("Restart the computer"), "{}", fix.steps);
+        assert!(fix.commands.is_empty() && fix.pane.is_none(), "{fix:?}");
+        // A written limit that is too long is not helped by a restart: the next cause writes a fitting one.
+        let long = windows_fix(
+            Some(&required),
+            "none",
+            &[
+                Cause::LockPolicyAfterRestart { secs: 1200 },
+                Cause::SaverNone,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            long.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 300 }]
+        );
+        // Without a limit in the manifest, a restart is all that the steps can name.
+        let free =
+            windows_fix(None, "none", &[Cause::LockPolicyAfterRestart { secs: 300 }]).unwrap();
+        assert!(
+            free.steps.contains("Restart the computer"),
+            "{}",
+            free.steps
+        );
+    }
+
+    #[test]
+    fn a_policy_on_the_saver_leaves_the_button_and_the_line_for_it() {
+        let required = max(5);
+        // The power settings decide, a policy sets the saver: the check names the policy first.
+        let fix = windows_fix(
+            Some(&required),
+            "gt_15min",
+            &[
+                Cause::SaverByPolicy,
+                Cause::SleepLock {
+                    secs: 1200,
+                    source: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(fix.pane, None);
+        assert_eq!(
+            fix.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 300 }]
+        );
+        assert!(fix.steps.contains("ask IT"), "{}", fix.steps);
+        assert!(
+            !fix.steps
+                .contains("Without administrator rights, use the screen saver"),
+            "{}",
+            fix.steps
         );
     }
 
@@ -1697,10 +1999,14 @@ mod tests {
             &[Cause::SaverByPolicy, Cause::SaverWait { secs: 1200 }],
         )
         .unwrap();
+        // The machine limit decides, so the card gives its line and its command, and no page.
         assert_eq!(fix.pane, None);
-        assert_eq!(fix.command_text(), None);
-        assert!(fix.steps.contains("Ask IT"), "{}", fix.steps);
+        assert_eq!(
+            fix.commands,
+            [crate::checks::FixCommand::LockPolicy { secs: 300 }]
+        );
         assert!(fix.steps.contains("5 min or less"), "{}", fix.steps);
+        assert!(!fix.steps.contains("Screen saver"), "{}", fix.steps);
         let unlimited = windows_fix(None, "gt_15min", &[Cause::SaverByPolicy]).unwrap();
         assert!(unlimited.steps.contains("Ask IT"), "{}", unlimited.steps);
     }
@@ -2447,8 +2753,17 @@ mod windows_steps_tests {
             )
             .unwrap()
         };
-        // The steps name the requirement and no command: a copied command would set it unchecked.
-        for min in [10, 12, 14, 15, 128] {
+        // Up to 14 characters the command sets the requirement. From 15 the steps name it, and no command.
+        for min in [10, 12, 14] {
+            let fix = measured("none", min);
+            assert_eq!(
+                fix.command_text(),
+                Some(format!("net accounts /minpwlen:{min}")),
+                "{min}"
+            );
+            assert!(fix.steps.contains(&format!("to {min}.")), "{}", fix.steps);
+        }
+        for min in [15, 128] {
             let fix = measured("none", min);
             assert_eq!(fix.command_text(), None, "{min}");
             assert!(
@@ -2458,6 +2773,30 @@ mod windows_steps_tests {
             );
             assert!(!fix.steps.contains("net accounts"), "{}", fix.steps);
         }
+        // Above what Windows allows (129 and more) and with no requirement: no command.
+        for min in [129, 1000] {
+            assert_eq!(measured("none", min).command_text(), None, "{min}");
+        }
+        // A requirement of 0 or less is met by every length: nothing to set.
+        assert_eq!(measured("none", 0).command_text(), None);
+        // The command gives the requirement of the manifest, whatever length was measured below it.
+        for value in ["0", "4", "11"] {
+            assert_eq!(
+                measured(value, 12).commands,
+                [crate::checks::FixCommand::PasswordLength { chars: 12 }],
+                "{value}"
+            );
+        }
+        // The same fix comes with the cause and without it.
+        let with_cause = fix_for_rule(
+            "builtin:password_min_length@1",
+            "password_min_length",
+            "none",
+            Os::Windows,
+            Some(&minimum(10)),
+            &[Cause::PasswordMinimum { chars: 0 }],
+        );
+        assert_eq!(with_cause, Some(measured("none", 10)));
         // A measured length that meets the requirement gets no steps.
         for value in ["12", "14"] {
             let met = measured(value, 12);
@@ -2475,6 +2814,32 @@ mod windows_steps_tests {
         )
         .unwrap();
         assert_eq!(unknown.command_text(), None);
+        // No requirement, no command.
+        let free = fix_for_rule(
+            "builtin:password_min_length@1",
+            "password_min_length",
+            "none",
+            Os::Windows,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(free.command_text(), None);
+    }
+
+    #[test]
+    fn a_measured_length_gives_its_cause_and_a_length_that_is_no_number_gives_none() {
+        assert_eq!(
+            password_minimum_causes("none"),
+            [Cause::PasswordMinimum { chars: 0 }]
+        );
+        assert_eq!(
+            password_minimum_causes("8"),
+            [Cause::PasswordMinimum { chars: 8 }]
+        );
+        for text in ["unknown", "", "-1", "many"] {
+            assert!(password_minimum_causes(text).is_empty(), "{text}");
+        }
     }
 
     #[test]
@@ -2536,6 +2901,7 @@ mod windows_steps_tests {
                         | Cause::DistroNotChecked { .. }
                         | Cause::SecurityUpdatesPending
                         | Cause::LastUpgradeAt { .. }
+                        | Cause::PowerNeverLocks { .. }
                 )
             {
                 continue;

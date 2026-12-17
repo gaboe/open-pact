@@ -1,13 +1,18 @@
 //! The sections that read the registry: secure boot, the screen lock, auto logon, the Windows
 //! version and PowerShell logging.
 
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+
+use super::super::logic::policy;
 use super::super::logic::screensaver::{self, Probe};
 use super::error::ReadError;
+use super::eventlog;
 use super::registry::{self, Read, Root};
 use super::{Ctx, Output, user_file, user_hives};
 
 pub(super) const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const DESKTOP: &str = r"Control Panel\Desktop";
+const SYSTEM_POLICY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const DESKTOP_POLICY: &str = r"Software\Policies\Microsoft\Windows\Control Panel\Desktop";
 const SCRIPT_BLOCK_LOGGING: &str =
     r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
@@ -25,10 +30,23 @@ pub(super) fn desktop(ctx: &Ctx) -> Output {
     );
     out.emit(
         "lock_policy",
-        registry::reg_value(
-            &Root::Machine,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-            "InactivityTimeoutSecs",
+        registry::reg_value(&Root::Machine, SYSTEM_POLICY, "InactivityTimeoutSecs"),
+    );
+    // Windows reads the inactivity limit at its start: a key written after the newest full start
+    // holds a value that does not count yet. Two records of that start must both put it before the
+    // write: the System event that Windows wrote at the start, and the boot time that the uptime
+    // gives, read right after the event. The limit counts only when both agree.
+    let started_event = eventlog::windows_started().unwrap_or_else(|error| {
+        out.note("Windows start event", &error);
+        None
+    });
+    let started_kernel = kernel_boot_unix();
+    out.emit(
+        "lock_policy_new",
+        policy::lock_policy_new(
+            registry::last_write(&Root::Machine, SYSTEM_POLICY),
+            started_event,
+            started_kernel,
         ),
     );
     match screen_savers(ctx) {
@@ -47,6 +65,20 @@ pub(super) fn desktop(ctx: &Ctx) -> Output {
         ),
     );
     out
+}
+
+/// The Unix time, in seconds, of the boot that the uptime counts: the wall clock less the
+/// milliseconds since the boot. The clock is sampled first and the uptime right after it. `None`
+/// when the clock is before 1970.
+fn kernel_boot_unix() -> Option<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    // SAFETY: GetTickCount64 takes no argument and reads no memory.
+    let uptime_ms = unsafe { GetTickCount64() };
+    let now_ms = i64::try_from(now.as_millis()).ok()?;
+    let uptime_ms = i64::try_from(uptime_ms).ok()?;
+    Some((now_ms - uptime_ms).div_euclid(1000))
 }
 
 fn screen_savers(ctx: &Ctx) -> Result<String, ReadError> {

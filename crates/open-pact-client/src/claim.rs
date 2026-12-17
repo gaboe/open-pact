@@ -1241,10 +1241,15 @@ mod tests {
         )]);
         let causes = BTreeMap::from([("screen_lock".to_owned(), vec![checks::Cause::SaverNone])]);
         let lines = hint_lines(&manifest, &results, &causes, Os::Windows);
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[0], "  why screen_lock: The screen saver is (None).");
         assert!(
-            lines[1].starts_with("  fix screen_lock: Open the screen saver settings"),
+            lines[2].starts_with("  run screen_lock: reg add"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[1].starts_with("  fix screen_lock: This computer must lock after"),
             "{}",
             lines[1]
         );

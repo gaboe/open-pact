@@ -528,8 +528,15 @@ pub fn manifest_why() -> open_pact_core::Manifest {
         r#"["on", "off", "unknown"]"#,
         r#""on""#,
     );
-    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}{log}{pslog}")).as_bytes())
-        .expect("a fictional manifest")
+    let password = manifest_control(
+        "password_min_length",
+        "{ integer = { min = 0, max = 128 }, values = [\"none\"] }",
+        "{ min = 10 }",
+    );
+    open_pact_core::Manifest::parse(
+        manifest_text(&format!("{lock}{audit}{log}{pslog}{password}")).as_bytes(),
+    )
+    .expect("a fictional manifest")
 }
 
 /// A Windows device that the company refused at 10:00 for one control: `id` has `value` and the
@@ -626,18 +633,101 @@ pub fn report_why_windows() -> Report {
     why_report(
         Os::Windows,
         "screen_lock = none, max 5 required",
-        "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
+        "This computer must lock after 5 min or less. Run the command below as an administrator. Windows then locks after 5 min without input, and also when the screen turns off. It applies to every user of this computer. Restart the computer after it.\nWithout administrator rights, use the screen saver instead.\nOpen the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
         "screen_lock",
         ControlValue::from("none"),
     )
 }
 
-/// The check of `report_why_windows`: no screen saver is chosen.
+/// The check of `report_why_windows`: no screen saver is chosen, and the power settings do not lock
+/// the computer either.
 pub fn why_windows_check() -> ClaimReport {
     why_check(
         "screen_lock",
         ControlValue::from("none"),
-        vec![open_pact_client::Cause::SaverNone],
+        vec![
+            open_pact_client::Cause::SaverNone,
+            open_pact_client::Cause::PowerNeverLocks {
+                source: Some(open_pact_client::PowerSource::Battery),
+                some_accounts: false,
+            },
+        ],
+    )
+}
+
+/// A Windows screen lock that fails because the screen turns off late and Windows asks for sign-in
+/// even later (8 min for a limit of 5): the card gives the machine limit as a command to copy and to
+/// run, and keeps the screen saver page for a person without administrator rights.
+pub fn report_why_lock() -> Report {
+    why_report(
+        Os::Windows,
+        "screen_lock = 8, max 5 required",
+        "This computer must lock after 5 min or less. Run the command below as an administrator. Windows then locks after 5 min without input, and also when the screen turns off. It applies to every user of this computer. Restart the computer after it.\nWithout administrator rights, use the screen saver instead.\nOpen the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
+        "screen_lock",
+        ControlValue::Integer(8),
+    )
+}
+
+/// The check of `report_why_lock`: on battery the screen turns off after 4 min, and the sign-in comes
+/// 4 min later; plugged in, the lock comes sooner.
+pub fn why_lock_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::Integer(8),
+        vec![open_pact_client::Cause::ScreenOffLock {
+            off: 240,
+            delay: 240,
+            source: Some(open_pact_client::PowerSource::Battery),
+        }],
+    )
+}
+
+/// A Windows screen lock after the button: the 5 min limit is written, and Windows reads it only
+/// after the next restart. The card asks for the restart and offers no command.
+pub fn report_why_restart() -> Report {
+    why_report(
+        Os::Windows,
+        "screen_lock = none, max 5 required",
+        "The lock limit is set, but Windows counts it only after a restart. Restart the computer, then check again.",
+        "screen_lock",
+        ControlValue::from("none"),
+    )
+}
+
+/// The check of `report_why_restart`: the limit is written, and the rest of the computer locks nothing.
+pub fn why_restart_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::from("none"),
+        vec![
+            open_pact_client::Cause::LockPolicyAfterRestart { secs: 300 },
+            open_pact_client::Cause::SaverNone,
+            open_pact_client::Cause::PowerNeverLocks {
+                source: None,
+                some_accounts: false,
+            },
+        ],
+    )
+}
+
+/// A Windows password length that fails because the computer has no minimum: the card says what the
+/// rule covers, and gives the command that sets the 10 characters of the manifest.
+pub fn report_why_password() -> Report {
+    why_report(
+        Os::Windows,
+        "password_min_length = none, min 10 required",
+        "This is a rule of this computer, not your password. Run the command below as an administrator: it sets the minimum password length of local accounts to 10.",
+        "password_min_length",
+        ControlValue::from("none"),
+    )
+}
+
+/// The check of `report_why_password`: Windows has no minimum password length.
+pub fn why_password_check() -> ClaimReport {
+    why_check(
+        "password_min_length",
+        ControlValue::from("none"),
+        vec![open_pact_client::Cause::PasswordMinimum { chars: 0 }],
     )
 }
 

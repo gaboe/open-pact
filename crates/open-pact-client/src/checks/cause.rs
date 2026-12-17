@@ -6,6 +6,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// The power source of a Windows power setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSource {
+    /// Plugged in.
+    Mains,
+    /// On battery.
+    Battery,
+}
+
 /// One fact that the client read and that explains a value that may fail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -15,6 +25,37 @@ pub enum Cause {
     /// Windows screen lock: a machine policy locks the computer after `secs`, and it decides the
     /// value whatever the screen saver says.
     LockPolicy { secs: u64 },
+    /// Windows screen lock: a machine policy locks the computer after `secs`, but Windows read the
+    /// policy before the value was written, so the limit counts only after the next restart. The
+    /// result then leaves the limit out.
+    LockPolicyAfterRestart { secs: u64 },
+    /// Windows screen lock: the screen turns off after `off` seconds, and Windows asks for a password
+    /// `delay` seconds after that. `source` names the power source that decides, when the two sources
+    /// differ.
+    ScreenOffLock {
+        off: u64,
+        delay: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<PowerSource>,
+    },
+    /// Windows screen lock: the computer sleeps after `secs`, and Windows asks for a password when it wakes.
+    /// `source` names the power source that decides, when the two sources differ.
+    SleepLock {
+        secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<PowerSource>,
+    },
+    /// Windows screen lock: neither the screen turning off nor the sleep locks this computer.
+    /// `source` names the power source where it does not, when the other one does; `some_accounts`
+    /// is true when only some accounts of this computer do not lock.
+    PowerNeverLocks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<PowerSource>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        some_accounts: bool,
+    },
+    /// Windows password: the minimum length of local passwords is `chars`; 0 means no minimum.
+    PasswordMinimum { chars: u32 },
     /// Windows screen lock: no screen saver is chosen.
     SaverNone,
     /// Windows screen lock: the screen saver is turned off.
@@ -283,6 +324,98 @@ impl fmt::Display for Cause {
                 "A policy locks this computer after {}. The screen saver does not count.",
                 span(*secs)
             ),
+            Cause::LockPolicyAfterRestart { secs } => write!(
+                f,
+                "The limit of {} applies after the next restart.",
+                span(*secs)
+            ),
+            Cause::ScreenOffLock { off, delay, source } if *delay == 0 => match source {
+                None => write!(
+                    f,
+                    "The screen turns off after {}, and only then Windows asks for sign-in.",
+                    span(*off)
+                ),
+                Some(PowerSource::Mains) => write!(
+                    f,
+                    "When plugged in, the screen turns off after {}, and only then Windows asks for sign-in.",
+                    span(*off)
+                ),
+                Some(PowerSource::Battery) => write!(
+                    f,
+                    "On battery, the screen turns off after {}, and only then Windows asks for sign-in.",
+                    span(*off)
+                ),
+            },
+            Cause::ScreenOffLock { off, delay, source } => match source {
+                None => write!(
+                    f,
+                    "The screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+                    span(*off),
+                    span(*delay),
+                    span(off.saturating_add(*delay))
+                ),
+                Some(PowerSource::Mains) => write!(
+                    f,
+                    "When plugged in, the screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+                    span(*off),
+                    span(*delay),
+                    span(off.saturating_add(*delay))
+                ),
+                Some(PowerSource::Battery) => write!(
+                    f,
+                    "On battery, the screen turns off after {} and Windows asks for sign-in {} later: {} in total.",
+                    span(*off),
+                    span(*delay),
+                    span(off.saturating_add(*delay))
+                ),
+            },
+            Cause::SleepLock { secs, source } => match source {
+                None => write!(
+                    f,
+                    "The computer goes to sleep after {}, and only then Windows asks for sign-in.",
+                    span(*secs)
+                ),
+                Some(PowerSource::Mains) => write!(
+                    f,
+                    "When plugged in, the computer goes to sleep after {}, and only then Windows asks for sign-in.",
+                    span(*secs)
+                ),
+                Some(PowerSource::Battery) => write!(
+                    f,
+                    "On battery, the computer goes to sleep after {}, and only then Windows asks for sign-in.",
+                    span(*secs)
+                ),
+            },
+            Cause::PasswordMinimum { chars: 0 } => f.write_str(
+                "Windows on this computer has no minimum password length, so a local account can have a short password or none.",
+            ),
+            Cause::PasswordMinimum { chars } => write!(
+                f,
+                "The minimum password length of local accounts on this computer is {chars}."
+            ),
+            Cause::PowerNeverLocks {
+                source,
+                some_accounts,
+            } => f.write_str(match (source, some_accounts) {
+                (None, false) => {
+                    "Turning off the screen or sleep does not lock this computer either."
+                }
+                (None, true) => {
+                    "Turning off the screen or sleep does not lock some accounts on this computer either."
+                }
+                (Some(PowerSource::Mains), false) => {
+                    "When plugged in, turning off the screen or sleep does not lock this computer either."
+                }
+                (Some(PowerSource::Mains), true) => {
+                    "When plugged in, turning off the screen or sleep does not lock some accounts on this computer either."
+                }
+                (Some(PowerSource::Battery), false) => {
+                    "On battery, turning off the screen or sleep does not lock this computer either."
+                }
+                (Some(PowerSource::Battery), true) => {
+                    "On battery, turning off the screen or sleep does not lock some accounts on this computer either."
+                }
+            }),
             Cause::SaverNone => f.write_str("The screen saver is (None)."),
             Cause::SaverOff => f.write_str("The screen saver is turned off."),
             Cause::SaverNotSecure => f.write_str(
@@ -674,6 +807,59 @@ impl Cause {
             Cause::LastUpgradeAt {
                 date: "2026-11-20".into(),
             },
+            Cause::ScreenOffLock {
+                off: 240,
+                delay: 240,
+                source: None,
+            },
+            Cause::ScreenOffLock {
+                off: 240,
+                delay: 0,
+                source: Some(PowerSource::Battery),
+            },
+            Cause::ScreenOffLock {
+                off: 240,
+                delay: 240,
+                source: Some(PowerSource::Mains),
+            },
+            Cause::SleepLock {
+                secs: 1200,
+                source: None,
+            },
+            Cause::SleepLock {
+                secs: 1200,
+                source: Some(PowerSource::Battery),
+            },
+            Cause::SleepLock {
+                secs: 1200,
+                source: Some(PowerSource::Mains),
+            },
+            Cause::PowerNeverLocks {
+                source: None,
+                some_accounts: false,
+            },
+            Cause::PowerNeverLocks {
+                source: None,
+                some_accounts: true,
+            },
+            Cause::PowerNeverLocks {
+                source: Some(PowerSource::Battery),
+                some_accounts: false,
+            },
+            Cause::PowerNeverLocks {
+                source: Some(PowerSource::Mains),
+                some_accounts: true,
+            },
+            Cause::PowerNeverLocks {
+                source: Some(PowerSource::Battery),
+                some_accounts: true,
+            },
+            Cause::PowerNeverLocks {
+                source: Some(PowerSource::Mains),
+                some_accounts: false,
+            },
+            Cause::PasswordMinimum { chars: 4 },
+            Cause::LockPolicyAfterRestart { secs: 300 },
             Cause::Other,
         ]
     }
@@ -727,6 +913,11 @@ mod tests {
         match cause {
             Cause::NeedsAdmin => 0,
             Cause::LockPolicy { .. } => 1,
+            Cause::ScreenOffLock { .. } => 91,
+            Cause::SleepLock { .. } => 92,
+            Cause::PowerNeverLocks { .. } => 93,
+            Cause::PasswordMinimum { .. } => 94,
+            Cause::LockPolicyAfterRestart { .. } => 95,
             Cause::SaverNone => 2,
             Cause::SaverOff => 3,
             Cause::SaverNotSecure => 4,
@@ -816,7 +1007,7 @@ mod tests {
             Cause::JournalOldest { .. } => 88,
             Cause::SecurityUpdatesPending => 89,
             Cause::LastUpgradeAt { .. } => 90,
-            Cause::Other => 91,
+            Cause::Other => 96,
         }
     }
 
@@ -827,7 +1018,7 @@ mod tests {
         places.dedup();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 92);
+        assert_eq!(places.len(), 97);
     }
 
     #[test]

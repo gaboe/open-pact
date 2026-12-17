@@ -79,8 +79,23 @@ const CASES: &[Case] = &[
         langs: &["cs", "en"],
     },
     Case {
+        script: "why_lock",
+        sample: Some("why-lock"),
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "why_password",
+        sample: Some("why-password"),
+        langs: &["cs", "en"],
+    },
+    Case {
         script: "why_policy",
         sample: Some("why-policy"),
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "why_restart",
+        sample: Some("why-restart"),
         langs: &["cs", "en"],
     },
     Case {
@@ -330,13 +345,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_156_distinct_runs() {
+    fn test_full_matrix_has_180_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 156);
+        assert_eq!(runs.len(), 180);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 156);
+        assert_eq!(unique.len(), 180);
     }
 
     #[test]
@@ -402,9 +417,9 @@ mod tests {
             .iter()
             .filter(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE").is_some())
             .collect();
-        // lock_hint (cs: 4), fix_buttons (en, cs: 8), fix_run (en, cs: 8), and the seven why_
-        // scripts (en, cs: 56).
-        assert_eq!(with_sample.len(), 4 + 8 + 8 + 56);
+        // lock_hint (cs: 4), fix_buttons (en, cs: 8), fix_run (en, cs: 8), and the ten why_
+        // scripts (en, cs: 80).
+        assert_eq!(with_sample.len(), 4 + 8 + 8 + 80);
         assert!(with_sample.iter().all(|run| {
             run.name.starts_with("lock_hint/")
                 || run.name.starts_with("fix_buttons/")

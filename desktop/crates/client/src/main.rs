@@ -449,14 +449,21 @@ fn after_recheck(
 /// What a run of the commands of a card means for the window. `Err` is the end of the operation,
 /// with the notice to show: the system is as it was, so no check runs. `Ok` is the note that stays
 /// beside the check, which runs at once.
-fn fix_outcome(ran: runner::fix_run::Ran) -> Result<Option<Notice>, Notice> {
+fn fix_outcome(ran: runner::fix_run::Ran, restart: bool) -> Result<Option<Notice>, Notice> {
     use runner::fix_run::Ran;
     match ran {
         Ran::Cancelled => Err(Notice::NotChanged),
         Ran::NotStarted(why) => Err(Notice::Text(why)),
+        // A machine policy takes its value at the next start of Windows, so the note says so.
+        // The script found every setting already as strict as the rule: nothing was written, so
+        // no restart is due and the check below shows the value as it is.
+        Ran::NothingWritten => Ok(Some(Notice::FixNotNeeded)),
+        Ran::Done if restart => Ok(Some(Notice::FixRestart)),
         Ran::Done => Ok(None),
         // A step before the failing one may have changed the system: the check runs anyway.
         Ran::Failed(code) => Ok(Some(Notice::FixFailed(code))),
+        // The script stopped before its write, because it could not read the value of its command.
+        Ran::CouldNotRead => Ok(Some(Notice::FixCouldNotRead)),
         Ran::Unknown => Ok(Some(Notice::FixUnknown)),
     }
 }
@@ -1068,6 +1075,13 @@ enum Notice {
     FixFailed(i32),
     /// The command of a card gave no end that the app can read. The check runs after it.
     FixUnknown,
+    /// The command of a card set a machine policy that Windows reads after a restart.
+    FixRestart,
+    /// The limit of the card was already met when the app read it again, so nothing ran.
+    FixNotNeeded,
+    /// The script could not read the current value of its command, so it wrote nothing. The check
+    /// runs after it.
+    FixCouldNotRead,
     /// Two notices at once: the first, then the second.
     Both(Box<Notice>, Box<Notice>),
     /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
@@ -1078,6 +1092,16 @@ enum Notice {
 }
 
 impl Notice {
+    /// A note that is no failure: the banner shows it in the warning colour, also beside another
+    /// notice that follows it.
+    fn is_note(&self) -> bool {
+        match self {
+            Notice::FixRestart | Notice::FixNotNeeded => true,
+            Notice::Both(first, _) => first.is_note(),
+            _ => false,
+        }
+    }
+
     fn text(&self, w: &Words) -> String {
         match self {
             Notice::Busy => w.chrome.busy.to_owned(),
@@ -1088,6 +1112,9 @@ impl Notice {
             Notice::ResultUnknown => w.issue.result_unknown.to_owned(),
             Notice::FixFailed(code) => (w.issue.run_failed)(*code),
             Notice::FixUnknown => w.issue.run_unknown.to_owned(),
+            Notice::FixRestart => w.issue.run_restart.to_owned(),
+            Notice::FixNotNeeded => w.issue.run_not_needed.to_owned(),
+            Notice::FixCouldNotRead => w.issue.run_could_not_read.to_owned(),
             Notice::Both(first, second) => format!("{} {}", first.text(w), second.text(w)),
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
@@ -1835,14 +1862,30 @@ impl AppView {
                 Outcome::failure,
                 async move {
                     let session = engine::session(&installed)?;
-                    // One administrator prompt covers the whole card. Cancelled or not started, the
-                    // system is as it was, so no check runs.
-                    let ran =
-                        engine::blocking(move || Ok(runner::fix_run::run_fix(&runner, &commands)))
-                            .await?;
-                    let note = match fix_outcome(ran) {
-                        Ok(note) => note,
-                        Err(notice) => return Ok(Outcome::Refused(notice)),
+                    // The card may be older than the system: the limits are read again, and a
+                    // command whose limit is already met does not run.
+                    let commands = engine::blocking(move || {
+                        Ok(runner::fix_run::still_needed(
+                            &commands,
+                            open_pact_client::read_now,
+                        ))
+                    })
+                    .await?;
+                    let note = if commands.is_empty() {
+                        // Nothing runs; the check below shows the value as it is now.
+                        Some(Notice::FixNotNeeded)
+                    } else {
+                        let restart = commands.iter().any(|command| command.needs_restart());
+                        // One administrator prompt covers the whole card. Cancelled or not started,
+                        // the system is as it was, so no check runs.
+                        let ran = engine::blocking(move || {
+                            Ok(runner::fix_run::run_fix(&runner, &commands))
+                        })
+                        .await?;
+                        match fix_outcome(ran, restart) {
+                            Ok(note) => note,
+                            Err(notice) => return Ok(Outcome::Refused(notice)),
+                        }
                     };
                     // The window reads this flag and shows the check as running.
                     rechecking.store(true, Ordering::Release);
@@ -4573,7 +4616,13 @@ impl Render for AppView {
             }));
         }
         if let Some(text) = self.error_text() {
-            page = page.child(banner(text, pal().bad, pal().bad_wash));
+            // The restart note is a warning, not a failure.
+            let (ink, wash) = if self.error.as_ref().is_some_and(Notice::is_note) {
+                (pal().warn_ink, pal().warn_wash)
+            } else {
+                (pal().bad, pal().bad_wash)
+            };
+            page = page.child(banner(text, ink, wash));
         }
         if let Some(failure) = &self.language_load {
             page = page.child(banner(
@@ -10595,22 +10644,59 @@ mod tests {
         use crate::fix_outcome;
         use runner::fix_run::Ran;
         assert!(matches!(
-            fix_outcome(Ran::Cancelled),
+            fix_outcome(Ran::Cancelled, false),
             Err(Notice::NotChanged)
         ));
         assert!(matches!(
-            fix_outcome(Ran::NotStarted("no file".into())),
+            fix_outcome(Ran::NotStarted("no file".into()), false),
             Err(Notice::Text(text)) if text == "no file"
         ));
-        assert!(matches!(fix_outcome(Ran::Done), Ok(None)));
+        assert!(matches!(fix_outcome(Ran::Done, false), Ok(None)));
         assert!(matches!(
-            fix_outcome(Ran::Failed(3)),
+            fix_outcome(Ran::Done, true),
+            Ok(Some(Notice::FixRestart))
+        ));
+        assert!(matches!(
+            fix_outcome(Ran::Cancelled, true),
+            Err(Notice::NotChanged)
+        ));
+        // A script that wrote nothing needs no restart, also for a command that would ask for one.
+        assert!(matches!(
+            fix_outcome(Ran::NothingWritten, true),
+            Ok(Some(Notice::FixNotNeeded))
+        ));
+        // A script that could not read its value wrote nothing: the check runs and says the value.
+        assert!(matches!(
+            fix_outcome(Ran::CouldNotRead, true),
+            Ok(Some(Notice::FixCouldNotRead))
+        ));
+        assert!(matches!(
+            fix_outcome(Ran::Failed(3), false),
             Ok(Some(Notice::FixFailed(3)))
         ));
         assert!(matches!(
-            fix_outcome(Ran::Unknown),
+            fix_outcome(Ran::Unknown, false),
             Ok(Some(Notice::FixUnknown))
         ));
+    }
+
+    #[test]
+    fn the_restart_note_and_the_not_needed_note_are_warnings_also_beside_another_notice() {
+        assert!(Notice::FixRestart.is_note());
+        assert!(Notice::FixNotNeeded.is_note());
+        let beside = Notice::Both(
+            Box::new(Notice::FixRestart),
+            Box::new(Notice::Text("The gateway did not answer.".into())),
+        );
+        assert!(beside.is_note());
+        // A failure first is a failure, also with a note behind it.
+        let failed = Notice::Both(Box::new(Notice::FixFailed(3)), Box::new(Notice::FixRestart));
+        assert!(!failed.is_note());
+        assert!(!Notice::FixUnknown.is_note());
+        // The words say that the limit applies after a restart, not that it may.
+        assert!(EN.issue.run_restart.contains("applies after a restart"));
+        assert!(CS.issue.run_restart.contains("platí až po restartu"));
+        assert_ne!(Notice::FixNotNeeded.text(&EN), Notice::FixRestart.text(&EN));
     }
 
     #[test]

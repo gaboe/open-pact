@@ -8,7 +8,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_QWORD, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    REG_MULTI_SZ, REG_QWORD, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW,
 };
 
 use super::super::logic::regtext::{self, RegData};
@@ -76,6 +77,35 @@ pub(super) fn exists(root: &Root, sub: &str) -> Option<bool> {
         Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Some(false),
         Err(_) => None,
     }
+}
+
+/// The last write time of key `sub` as a FILETIME (100 ns steps since 1601). `None` when the key
+/// cannot be opened or asked.
+pub(super) fn last_write(root: &Root, sub: &str) -> Option<u64> {
+    let key = open(root, sub).ok()?;
+    let mut time = windows_sys::Win32::Foundation::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `key` is open, and only the last write time is asked for: every other pointer is null.
+    let status = unsafe {
+        RegQueryInfoKeyW(
+            key.0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut time,
+        )
+    };
+    (status == ERROR_SUCCESS)
+        .then(|| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
 }
 
 /// Reads value `name` of key `sub` as PowerShell would show it.

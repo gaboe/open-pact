@@ -836,8 +836,8 @@ impl<'a> Device<'a> {
         causes: &[Cause],
     ) -> Option<open_pact_client::Fix> {
         let os = self.os()?;
-        // A reader returns the password length with no cause, so its card has no cause to start from:
-        // its fix is the command for the number that the manifest requires.
+        // A result of an older client or of a claim has no causes. The password length still gets its
+        // steps, because the value names the cause (see `implied_causes`).
         if causes.is_empty() && !(id == "password_min_length" && os == Os::Windows) {
             return None;
         }
@@ -5502,9 +5502,16 @@ mod tests {
         let report = samples::report_why_windows();
         let check = samples::why_windows_check();
         let view = why_view(&EN, &report, Some(&check));
-        assert_eq!(view.why, vec!["The screen saver is (None)."]);
+        assert_eq!(
+            view.why,
+            vec![
+                "The screen saver is (None).",
+                "On battery, turning off the screen or sleep does not lock this computer either."
+            ]
+        );
         assert_eq!(view.pane, Some(Pane::WindowsScreenSaver));
-        assert!(view.commands.is_empty());
+        // The saver card gives the machine limit as its command, and keeps its page.
+        assert_eq!(view.commands.len(), 1);
         assert!(!view.needs_admin);
         let fix = view.fix.expect("steps");
         assert!(
@@ -5512,7 +5519,13 @@ mod tests {
             "{fix}"
         );
         let czech = why_view(&CS, &report, Some(&check));
-        assert_eq!(czech.why, vec!["Není vybraný žádný spořič obrazovky."]);
+        assert_eq!(
+            czech.why,
+            vec![
+                "Není vybraný žádný spořič obrazovky.",
+                "Na baterii počítač nezamkne ani vypnutí obrazovky, ani režim spánku."
+            ]
+        );
         let fix = czech.fix.expect("steps");
         assert!(fix.contains("čekání na 5 min nebo méně"), "{fix}");
         assert!(!fix.contains("{}"), "{fix}");
@@ -5532,6 +5545,167 @@ mod tests {
         let command = open_pact_client::commands_text(&view.commands);
         assert!(command.starts_with("reg add \"HKLM\\"), "{command}");
         assert!(command.contains("/d 300 /f"), "{command}");
+    }
+
+    #[test]
+    fn a_screen_off_lock_card_gives_its_numbers_and_the_machine_limit_in_both_languages() {
+        let report = samples::report_why_lock();
+        let check = samples::why_lock_check();
+        let view = why_view(&EN, &report, Some(&check));
+        assert_eq!(
+            view.why,
+            vec![
+                "On battery, the screen turns off after 4 min and Windows asks for sign-in 4 min later: 8 min in total."
+            ]
+        );
+        // The limit is the command, and the saver page stays for a person without the right.
+        assert_eq!(
+            view.commands,
+            vec![open_pact_client::FixCommand::LockPolicy { secs: 300 }]
+        );
+        assert_eq!(view.pane, Some(Pane::WindowsScreenSaver));
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("must lock after 5 min or less"), "{fix}");
+        assert!(fix.contains("every user of this computer"), "{fix}");
+        assert!(fix.contains("Without administrator rights"), "{fix}");
+        assert!(!fix.contains("{}"), "{fix}");
+        let czech = why_view(&CS, &report, Some(&check));
+        assert_eq!(
+            czech.why,
+            vec![
+                "Na baterii se obrazovka vypne po 4 min a Windows chce přihlášení až po dalších 4 min: celkem 8 min."
+            ]
+        );
+        let fix = czech.fix.expect("steps");
+        assert!(
+            fix.contains("Počítač se musí zamknout nejpozději po 5 min."),
+            "{fix}"
+        );
+        assert!(
+            fix.contains("Platí to pro všechny uživatele počítače."),
+            "{fix}"
+        );
+        assert!(
+            fix.contains("Bez práv správce použijte místo toho spořič obrazovky."),
+            "{fix}"
+        );
+        assert!(!fix.contains("{}"), "{fix}");
+    }
+
+    #[test]
+    fn a_limit_that_is_written_and_not_read_yet_asks_for_the_restart_and_offers_no_command() {
+        let report = samples::report_why_restart();
+        let check = samples::why_restart_check();
+        let view = why_view(&EN, &report, Some(&check));
+        assert_eq!(
+            view.why[0],
+            "The limit of 5 min applies after the next restart."
+        );
+        assert!(view.commands.is_empty() && view.pane.is_none());
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("Restart the computer"), "{fix}");
+        let czech = why_view(&CS, &report, Some(&check));
+        assert_eq!(
+            czech.why[0],
+            "Limit 5 min začne platit až po příštím restartu."
+        );
+        assert!(czech.commands.is_empty() && czech.pane.is_none());
+        let fix = czech.fix.expect("steps");
+        assert!(fix.contains("Restartujte počítač"), "{fix}");
+        assert!(!fix.contains("{}"), "{fix}");
+    }
+
+    #[test]
+    fn a_record_of_an_older_client_with_the_lock_time_only_gets_the_button_on_windows() {
+        let report = samples::report_why_lock();
+        let mut old = samples::why_lock_check();
+        old.controls[0].value = ControlValue::Integer(20);
+        old.controls[0].causes = vec![open_pact_client::Cause::LockAfter { secs: 1200 }];
+        let view = why_view(&EN, &report, Some(&old));
+        assert_eq!(
+            view.commands,
+            vec![open_pact_client::FixCommand::LockPolicy { secs: 300 }]
+        );
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("must lock after 5 min or less"), "{fix}");
+    }
+
+    #[test]
+    fn a_policy_on_the_saver_leaves_the_button_and_the_ask_it_line_and_no_saver_page() {
+        let report = samples::report_why_lock();
+        let mut forced = samples::why_lock_check();
+        forced.controls[0].value = ControlValue::Integer(20);
+        forced.controls[0].causes = vec![
+            open_pact_client::Cause::SaverByPolicy,
+            open_pact_client::Cause::SleepLock {
+                secs: 1200,
+                source: None,
+            },
+        ];
+        let view = why_view(&EN, &report, Some(&forced));
+        assert_eq!(view.pane, None);
+        assert_eq!(
+            view.commands,
+            vec![open_pact_client::FixCommand::LockPolicy { secs: 300 }]
+        );
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("ask IT"), "{fix}");
+        assert!(!fix.contains("use the screen saver instead"), "{fix}");
+        let czech = why_view(&CS, &report, Some(&forced));
+        let fix = czech.fix.expect("steps");
+        assert!(fix.contains("zeptejte IT"), "{fix}");
+        assert!(!fix.contains("{}") && !fix.contains("ask IT"), "{fix}");
+    }
+
+    #[test]
+    fn a_password_length_card_gives_its_number_the_command_and_what_the_rule_covers() {
+        let report = samples::report_why_password();
+        let check = samples::why_password_check();
+        let view = why_view(&EN, &report, Some(&check));
+        assert_eq!(
+            view.why,
+            vec![
+                "Windows on this computer has no minimum password length, so a local account can have a short password or none."
+            ]
+        );
+        assert_eq!(view.pane, None);
+        assert_eq!(
+            view.commands,
+            vec![open_pact_client::FixCommand::PasswordLength { chars: 10 }]
+        );
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("not your password"), "{fix}");
+        assert!(fix.contains("Microsoft account"), "{fix}");
+        assert!(!fix.contains("{}"), "{fix}");
+        let czech = why_view(&CS, &report, Some(&check));
+        assert_eq!(
+            czech.why,
+            vec![
+                "Windows v tomto počítači nemají nastavenou minimální délku hesla, takže místní účet může mít krátké heslo nebo žádné."
+            ]
+        );
+        let fix = czech.fix.expect("steps");
+        assert!(fix.contains("ne vaše heslo"), "{fix}");
+        assert!(fix.contains("účtu Microsoft"), "{fix}");
+        assert!(
+            fix.contains("Požádejte toho, kdo počítač spravuje."),
+            "{fix}"
+        );
+        assert!(!fix.contains("{}"), "{fix}");
+        // A length that is a number says it.
+        let mut eight = samples::why_password_check();
+        eight.controls[0].value = ControlValue::Integer(8);
+        eight.controls[0].causes = vec![open_pact_client::Cause::PasswordMinimum { chars: 8 }];
+        let view = why_view(&EN, &report, Some(&eight));
+        assert_eq!(
+            view.why,
+            vec!["The minimum password length of local accounts on this computer is 8."]
+        );
+        let czech = why_view(&CS, &report, Some(&eight));
+        assert_eq!(
+            czech.why,
+            vec!["Minimální délka hesla místních účtů v tomto počítači je 8."]
+        );
     }
 
     #[test]
@@ -5632,7 +5806,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_password_length_card_names_the_setting_and_no_command_though_the_reader_gives_no_cause()
+    fn the_windows_password_length_card_gives_the_command_up_to_14_and_the_setting_above_it_without_a_cause()
      {
         let report = samples::report_why_windows();
         let manifest = open_pact_core::Manifest::parse(
@@ -5652,12 +5826,33 @@ mod tests {
         let fix = device
             .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
             .expect("a fix");
-        assert!(fix.commands.is_empty());
-        assert!(
-            fix.steps.contains("set it to at least 12,"),
-            "{}",
-            fix.steps
+        // Up to 14 characters the card gives the command that sets the manifest number.
+        assert_eq!(
+            fix.commands,
+            vec![open_pact_client::FixCommand::PasswordLength { chars: 12 }]
         );
+        assert!(fix.steps.contains("to 12."), "{}", fix.steps);
+        assert!(fix.steps.contains("Microsoft account"), "{}", fix.steps);
+        // A requirement of 15 or more names the setting of Windows, and no command.
+        let long = open_pact_core::Manifest::parse(
+            samples::manifest_text(&samples::manifest_control(
+                "password_min_length",
+                "{ integer = { min = 0, max = 128 }, values = [\"none\"] }",
+                "{ min = 15 }",
+            ))
+            .as_bytes(),
+        )
+        .expect("a fictional manifest");
+        let long_device = Device {
+            last_claim: report.last_claim.as_ref(),
+            manifest: Some(&long),
+            ..Device::default()
+        };
+        let beyond = long_device
+            .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
+            .expect("steps");
+        assert!(beyond.commands.is_empty());
+        assert!(beyond.steps.contains("at least 15"), "{}", beyond.steps);
         // A length that already meets the requirement gets no command: it would lower the minimum.
         let met = device
             .cause_fix("password_min_length", &ControlValue::Integer(14), &[])

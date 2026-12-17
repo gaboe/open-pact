@@ -149,9 +149,12 @@ fn event_day(age: &ControlValue, key: &str) -> Option<String> {
         .ok()
         .map(cause::iso_date)
 }
-pub fn password_min_length() -> ControlValue {
-    parse_min_length(value("password_min_length").unwrap_or_default())
+pub fn password_min_length() -> Reading {
+    let reading = parse_min_length(value("password_min_length").unwrap_or_default());
+    let causes = super::hints::password_minimum_causes(&reading.to_string());
+    with(reading, causes)
 }
+
 fn parse_min_length(text: &str) -> ControlValue {
     match parse_number(text, i32::MAX, false) {
         ControlValue::Integer(0) => "none".into(),
@@ -323,16 +326,28 @@ fn lock() -> (Lock, Vec<Cause>) {
         },
         _ => None,
     };
+    // Windows reads the limit when it starts. A value that was written after the start does not
+    // count yet, so the result leaves it out and says so. A time that cannot be read is unknown.
+    let pending = match (policy, value("lock_policy_new")) {
+        (Some(_), Some("!")) => return (Lock::Unknown, Vec::new()),
+        (Some(secs), Some("1")) => Some(secs),
+        _ => None,
+    };
+    let counted = policy.filter(|_| pending.is_none());
     let (rest, causes) = screen_savers_lock(
         value("screen_savers").unwrap_or_default(),
         value("power_lock"),
-        policy.is_some(),
+        counted.is_some(),
     );
-    match (policy, rest) {
+    let (lock, mut causes) = match (counted, rest) {
         (Some(policy), Lock::Seconds(rest)) if rest < policy => (Lock::Seconds(rest), causes),
         (Some(secs), _) => (Lock::Seconds(secs), vec![Cause::LockPolicy { secs }]),
         (None, rest) => (rest, causes),
+    };
+    if let Some(secs) = pending {
+        causes.insert(0, Cause::LockPolicyAfterRestart { secs });
     }
+    (lock, causes)
 }
 
 /// Whether this run had no administrator right. A batch that does not say, such as a fixture, is
@@ -1016,6 +1031,7 @@ fn screen_savers_lock(data: &str, power: Option<&str>, limit: bool) -> (Lock, Ve
     }
     let mut weakest = Lock::Seconds(0);
     let mut causes = Vec::new();
+    let mut locking_user = false;
     for user in data.split(';') {
         let fields: Vec<_> = user.split('|').collect();
         let (active, secure, timeout, executable, policy, delay) = match fields.as_slice() {
@@ -1076,37 +1092,64 @@ fn screen_savers_lock(data: &str, power: Option<&str>, limit: bool) -> (Lock, Ve
             let by_limit = limit && lock != power_lock::lock(text, delay, false);
             (lock, by_limit)
         });
-        let power_cause = |secs, by_limit| {
+        let power_cause = |secs, by_limit| -> Vec<Cause> {
             if by_limit {
-                Cause::LockPolicy { secs }
+                vec![Cause::LockPolicy { secs }]
             } else {
-                Cause::LockAfter { secs }
+                power
+                    .and_then(|text| power_lock::cause(text, power_lock::delay(delay), secs))
+                    .into_iter()
+                    .collect()
             }
         };
+        let mut power_decides = false;
         let (lock, mut user_causes) = match (lock, by_power) {
             (_, Some((Lock::Unknown, _))) => return (Lock::Unknown, Vec::new()),
             (Lock::None, Some((Lock::Seconds(secs), by_limit))) => {
-                (Lock::Seconds(secs), vec![power_cause(secs, by_limit)])
+                power_decides = !by_limit;
+                (Lock::Seconds(secs), power_cause(secs, by_limit))
             }
             (Lock::Seconds(own), Some((Lock::Seconds(secs), by_limit))) if secs < own => {
-                (Lock::Seconds(secs), vec![power_cause(secs, by_limit)])
+                power_decides = !by_limit;
+                (Lock::Seconds(secs), power_cause(secs, by_limit))
             }
             _ => (lock, user_causes),
         };
+        // Neither the screen saver nor the power settings lock the user: the card says so, beside the
+        // saver cause. When only one power source never locks, the sentence names it.
+        if lock == Lock::None && by_power.is_some_and(|(power_lock, _)| power_lock == Lock::None) {
+            user_causes.push(Cause::PowerNeverLocks {
+                source: power.and_then(|text| {
+                    power_lock::never_locks_on(text, power_lock::delay(delay), limit)
+                }),
+                some_accounts: false,
+            });
+        }
         // The user cannot change the setting that decides when a policy set it: the card then
-        // sends the user to IT, not to the dialog.
+        // sends the user to IT, not to the dialog. The same holds when the power settings decide but
+        // a policy sets the screen saver: the saver cannot be the way out.
         if user_causes
             .iter()
             .filter_map(decided_by)
             .any(|letter| policy.contains(letter))
+            || (power_decides && !policy.is_empty())
         {
             user_causes.insert(0, Cause::SaverByPolicy);
         }
+        locking_user |= matches!(lock, Lock::Seconds(_));
         let combined = weakest.weaker(lock);
         if combined == lock && combined != weakest {
             causes = user_causes;
         }
         weakest = combined;
+    }
+    // Some accounts lock and the weakest one does not: the card says that only some accounts are free.
+    if weakest == Lock::None && locking_user {
+        for cause in &mut causes {
+            if let Cause::PowerNeverLocks { some_accounts, .. } = cause {
+                *some_accounts = true;
+            }
+        }
     }
     (weakest, causes)
 }
@@ -1424,6 +1467,25 @@ mod tests {
     use super::*;
     use crate::checks::{EventMarkerRead, EventMarkerReads};
 
+    /// Prints what the check says about the inactivity limit of this computer. The VM job of the lock
+    /// fix writes the value by hand, runs this before and after a restart, and removes the value.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "reads the real machine: the Windows VM job of the lock fix runs it"]
+    fn the_check_reports_the_state_of_the_inactivity_limit() {
+        let batch = batch();
+        eprintln!("lock_policy = {:?}", batch.values.get("lock_policy"));
+        eprintln!(
+            "lock_policy_new = {:?}",
+            batch.values.get("lock_policy_new")
+        );
+        let reading = screen_lock_minutes();
+        eprintln!(
+            "screen_lock_minutes = {:?} causes = {:?}",
+            reading.value, reading.causes
+        );
+    }
+
     #[test]
     #[cfg(windows)]
     fn native_batch_emits_every_metric() {
@@ -1440,6 +1502,7 @@ mod tests {
             "screen_savers",
             "power_lock",
             "lock_policy",
+            "lock_policy_new",
             "os",
             "patch_date",
             "preboot",
@@ -2231,6 +2294,7 @@ mod v31_tests {
 #[cfg(test)]
 mod cause_tests {
     use super::*;
+    use crate::checks::PowerSource;
     use contract_adapter::with_values;
 
     /// A batch with a machine policy value and the screen saver records of the users.
@@ -2272,7 +2336,11 @@ mod cause_tests {
             minutes_of("", saver, POWER),
             (
                 ControlValue::Integer(9),
-                vec![Cause::LockAfter { secs: 540 }]
+                vec![Cause::ScreenOffLock {
+                    off: 300,
+                    delay: 240,
+                    source: Some(PowerSource::Battery),
+                }]
             )
         );
         // The same notebook without a battery: 240 s + 240 s.
@@ -2280,7 +2348,11 @@ mod cause_tests {
             minutes_of("0", saver, "s0|240,600,1"),
             (
                 ControlValue::Integer(8),
-                vec![Cause::LockAfter { secs: 480 }]
+                vec![Cause::ScreenOffLock {
+                    off: 240,
+                    delay: 240,
+                    source: None,
+                }]
             )
         );
         // The settings page of the notebook says "Every time", and a record from before the sixth field.
@@ -2297,7 +2369,11 @@ mod cause_tests {
             minutes_of("", "|||none||60", "s0|600,120,1"),
             (
                 ControlValue::Integer(3),
-                vec![Cause::LockAfter { secs: 180 }]
+                vec![Cause::ScreenOffLock {
+                    off: 120,
+                    delay: 60,
+                    source: None,
+                }]
             )
         );
     }
@@ -2317,7 +2393,11 @@ mod cause_tests {
             minutes_of("", "|||none||420", "s0|120,900,1"),
             (
                 ControlValue::Integer(9),
-                vec![Cause::LockAfter { secs: 540 }]
+                vec![Cause::ScreenOffLock {
+                    off: 120,
+                    delay: 420,
+                    source: None,
+                }]
             )
         );
     }
@@ -2337,7 +2417,11 @@ mod cause_tests {
             minutes_of("", "1|0|120|valid||420", "s0|360,900,1"),
             (
                 ControlValue::Integer(13),
-                vec![Cause::LockAfter { secs: 780 }]
+                vec![Cause::ScreenOffLock {
+                    off: 360,
+                    delay: 420,
+                    source: None,
+                }]
             )
         );
     }
@@ -2396,7 +2480,16 @@ mod cause_tests {
     fn a_sign_in_delay_of_never_leaves_only_the_screen_saver() {
         assert_eq!(
             minutes_of("", "|||none||-1", "s0|240,600,1"),
-            ("none".into(), vec![Cause::SaverNone])
+            (
+                "none".into(),
+                vec![
+                    Cause::SaverNone,
+                    Cause::PowerNeverLocks {
+                        source: None,
+                        some_accounts: false,
+                    }
+                ]
+            )
         );
         assert_eq!(
             minutes_of("", "1|1|600|valid||-1", "s0|240,600,1"),
@@ -2404,6 +2497,170 @@ mod cause_tests {
                 ControlValue::Integer(10),
                 vec![Cause::SaverWait { secs: 600 }]
             )
+        );
+    }
+
+    /// The minutes of `screen_lock@2` for a batch whose limit key has the write state `new`.
+    fn minutes_with_new(
+        policy: &str,
+        new: &str,
+        savers: &str,
+        power: &str,
+    ) -> (ControlValue, Vec<Cause>) {
+        let text = format!(
+            "lock_policy\t{policy}\nlock_policy_new\t{new}\nscreen_savers\t{savers}\npower_lock\t{power}\n"
+        );
+        let reading = with_values(&text, screen_lock_minutes);
+        (reading.value, reading.causes)
+    }
+
+    #[test]
+    fn a_limit_written_before_the_start_counts() {
+        let saver = "|||none||0";
+        assert_eq!(
+            minutes_with_new("300", "0", saver, "none|!,!,1"),
+            (
+                ControlValue::Integer(5),
+                vec![Cause::LockPolicy { secs: 300 }]
+            )
+        );
+        // A batch that does not say when the key was written counts the limit, as before.
+        assert_eq!(
+            minutes_of("300", saver, "none|!,!,1"),
+            minutes_with_new("300", "0", saver, "none|!,!,1")
+        );
+    }
+
+    #[test]
+    fn a_limit_written_after_the_start_does_not_count_and_the_other_sources_decide() {
+        // The button wrote 5 min, and Windows has not read it: no screen saver, no power lock.
+        assert_eq!(
+            minutes_with_new("300", "1", "|||none||0", "none|!,!,1"),
+            (
+                "none".into(),
+                vec![
+                    Cause::LockPolicyAfterRestart { secs: 300 },
+                    Cause::SaverNone,
+                    Cause::PowerNeverLocks {
+                        source: None,
+                        some_accounts: false
+                    }
+                ]
+            )
+        );
+        // A saver that locks after 2 minutes counts, and the pending limit stays in the causes.
+        assert_eq!(
+            minutes_with_new("300", "1", "1|1|120|valid||0", "none|!,!,1"),
+            (
+                ControlValue::Integer(2),
+                vec![
+                    Cause::LockPolicyAfterRestart { secs: 300 },
+                    Cause::SaverWait { secs: 120 }
+                ]
+            )
+        );
+        // The pending limit does not lock a Modern Standby screen when it turns off: the screen
+        // off time of the power settings (120 s) does.
+        assert_eq!(
+            minutes_with_new("300", "1", "|||none||0", "s0|120,900,1").0,
+            ControlValue::Integer(2)
+        );
+        // No limit, no pending state, whatever the flag says.
+        assert_eq!(
+            minutes_with_new("", "1", "|||none||0", "none|!,!,1"),
+            minutes_with_new("", "0", "|||none||0", "none|!,!,1")
+        );
+    }
+
+    #[test]
+    fn a_write_time_that_cannot_be_read_leaves_the_lock_unknown() {
+        assert_eq!(
+            minutes_with_new("300", "!", "|||none||0", "none|!,!,1"),
+            ("unknown".into(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_sentence_names_the_power_source_where_the_computer_does_not_lock() {
+        // Mains power asks for a password on wake, battery does not: the battery never locks.
+        assert_eq!(
+            minutes_of("", "|||none||0", "s3|!,120,1|!,120,0"),
+            (
+                "none".into(),
+                vec![
+                    Cause::SaverNone,
+                    Cause::PowerNeverLocks {
+                        source: Some(PowerSource::Battery),
+                        some_accounts: false
+                    }
+                ]
+            )
+        );
+        // The source that decides a time is named when the two differ.
+        assert_eq!(
+            minutes_of("", "|||none||0", "s3|!,120,1|!,900,1"),
+            (
+                ControlValue::Integer(15),
+                vec![Cause::SleepLock {
+                    secs: 900,
+                    source: Some(PowerSource::Battery)
+                }]
+            )
+        );
+    }
+
+    #[test]
+    fn the_sentence_says_when_only_some_accounts_do_not_lock() {
+        // The first account asks again at once, the second never.
+        assert_eq!(
+            minutes_of("", "|||none||0;|||none||-1", "s0|240,600,1"),
+            (
+                "none".into(),
+                vec![
+                    Cause::SaverNone,
+                    Cause::PowerNeverLocks {
+                        source: None,
+                        some_accounts: true
+                    }
+                ]
+            )
+        );
+        // Every account is free: the sentence does not say "some".
+        assert_eq!(
+            minutes_of("", "|||none||-1;|||none||-1", "s0|240,600,1").1,
+            vec![
+                Cause::SaverNone,
+                Cause::PowerNeverLocks {
+                    source: None,
+                    some_accounts: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_policy_on_the_saver_is_named_when_the_power_settings_decide() {
+        // A policy turns the saver off, and the sleep after 20 minutes locks.
+        assert_eq!(
+            minutes_of("", "0|1|120|valid|a", "s3|!,1200,1"),
+            (
+                ControlValue::Integer(20),
+                vec![
+                    Cause::SaverByPolicy,
+                    Cause::SleepLock {
+                        secs: 1200,
+                        source: None
+                    }
+                ]
+            )
+        );
+        // Without a policy on the saver, the saver stays a way out.
+        assert_eq!(
+            minutes_of("", "0|1|120|valid||0", "s3|!,1200,1").1,
+            vec![Cause::SleepLock {
+                secs: 1200,
+                source: None
+            }]
         );
     }
 
@@ -2430,7 +2687,11 @@ mod cause_tests {
             minutes_of("", "1|1|1200|valid||240", POWER),
             (
                 ControlValue::Integer(9),
-                vec![Cause::LockAfter { secs: 540 }]
+                vec![Cause::ScreenOffLock {
+                    off: 300,
+                    delay: 240,
+                    source: Some(PowerSource::Battery),
+                }]
             )
         );
         // A policy that is shorter than the screen off time wins.
@@ -2465,7 +2726,11 @@ mod cause_tests {
             minutes_of("", "|||none||240;|||none||600", "s0|240,600,1"),
             (
                 ControlValue::Integer(14),
-                vec![Cause::LockAfter { secs: 840 }]
+                vec![Cause::ScreenOffLock {
+                    off: 240,
+                    delay: 600,
+                    source: None,
+                }]
             )
         );
     }
@@ -2485,7 +2750,10 @@ mod cause_tests {
             minutes_of("", "|||none||", "s3|!,600,1"),
             (
                 ControlValue::Integer(10),
-                vec![Cause::LockAfter { secs: 600 }]
+                vec![Cause::SleepLock {
+                    secs: 600,
+                    source: None,
+                }]
             )
         );
     }
@@ -2682,6 +2950,34 @@ mod cause_tests {
                 lock_of("0", savers),
                 ("gt_15min", vec![Cause::SaverWait { secs: 1200 }]),
                 "{savers}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_limit_of_five_minutes_never_gives_more_than_five_minutes() {
+        // The lock command sets the limit, so every computer below ends at 5 minutes or less, whatever
+        // its saver, its sleep model, its sign-in delay or its power source says.
+        let cases = [
+            // Modern Standby: a long screen-off time and a long delay.
+            ("|||none||600", "s0|900,900,1|900,900,1"),
+            ("|||none||-1", "s0|240,600,1"),
+            // Classic sleep.
+            ("|||none||", "s3|!,1200,1"),
+            // A computer with no sleep and no screen saver.
+            ("||0|none", "none|!,!,1"),
+            // A saver that a policy sets, and one that never asks for a password.
+            ("1|1|1200|valid|t", "s0|900,900,1"),
+            ("1|0|1200|valid", "s3|!,1200,1"),
+            // Two users: the weakest decides.
+            ("|||none||600;1|1|1200|valid", "s0|900,900,1"),
+            ("1|1|1200|valid;|||none||600", "s3|!,1200,1"),
+        ];
+        for (savers, power) in cases {
+            let (value, _) = minutes_of("300", savers, power);
+            assert!(
+                matches!(value, ControlValue::Integer(minutes) if minutes <= 5),
+                "{savers} {power}: {value:?}"
             );
         }
     }
@@ -3206,6 +3502,34 @@ mod why_tests {
             vec![Cause::ScriptBlockLoggingOff { machine: false }]
         );
         assert!(logging("1|").is_empty());
+    }
+
+    #[test]
+    fn the_password_length_names_its_number_and_an_unreadable_one_has_no_cause() {
+        let length = |data: &str| {
+            read(
+                password_min_length,
+                &format!("password_min_length\t{data}\n"),
+            )
+        };
+        let none = length("0");
+        assert_eq!(none.value, "none");
+        assert_eq!(none.causes, vec![Cause::PasswordMinimum { chars: 0 }]);
+        for chars in [8, 12] {
+            let reading = length(&chars.to_string());
+            assert_eq!(reading.value, ControlValue::Integer(chars));
+            assert_eq!(
+                reading.causes,
+                vec![Cause::PasswordMinimum {
+                    chars: chars as u32
+                }]
+            );
+        }
+        for unreadable in ["", "!", "many"] {
+            let reading = length(unreadable);
+            assert_eq!(reading.value, "unknown", "{unreadable}");
+            assert!(reading.causes.is_empty(), "{unreadable}");
+        }
     }
 
     #[test]
