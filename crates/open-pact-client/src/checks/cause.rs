@@ -16,6 +16,25 @@ pub enum PowerSource {
     Battery,
 }
 
+/// Whether the owner can set a startup PIN in Windows, for a drive that the TPM chip alone unlocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupPin {
+    /// The policy could not be read, or an older client wrote the cause.
+    #[default]
+    Unknown,
+    /// Windows Home: no startup PIN.
+    Home,
+    /// The drive has no recovery password: a forgotten PIN would lose the data.
+    NoRecoveryKey,
+    /// Somebody set the policy, and it does not allow a PIN.
+    Blocked,
+    /// Nobody set the policy, so Windows offers no PIN. The only state with the button.
+    NotSet,
+    /// Windows offers the PIN. Only the owner's step is left.
+    Allowed,
+}
+
 /// One fact that the client read and that explains a value that may fail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -183,8 +202,13 @@ pub enum Cause {
     /// works, or its work is paused: the code of the drive does not tell which.
     BitLockerConverting { encrypting: bool },
     /// Startup PIN: a protector with the TPM chip alone unlocks the drive. `has_pin`: a PIN protector
-    /// exists too, and the TPM-only protector was not deleted.
-    TpmOnlyProtector { has_pin: bool },
+    /// exists too, and the TPM-only protector was not deleted. `startup_pin`: whether Windows offers
+    /// the owner a startup PIN.
+    TpmOnlyProtector {
+        has_pin: bool,
+        #[serde(default)]
+        startup_pin: StartupPin,
+    },
     /// Firewall: off for the domain network.
     FirewallDomainOff,
     /// Firewall: off for the private network.
@@ -604,8 +628,8 @@ impl fmt::Display for Cause {
             Cause::BitLockerSuspended { .. } => f.write_str("BitLocker protection is suspended: the system drive is encrypted, but its key is stored in the clear."),
             Cause::BitLockerConverting { encrypting: true } => f.write_str("BitLocker has not finished encrypting the system drive. It is working, or its work is paused."),
             Cause::BitLockerConverting { encrypting: false } => f.write_str("BitLocker has not finished decrypting the system drive. It is working, or its work is paused."),
-            Cause::TpmOnlyProtector { has_pin: false } => f.write_str("The system drive unlocks with the TPM chip alone, with no PIN before Windows starts."),
-            Cause::TpmOnlyProtector { has_pin: true } => f.write_str("A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN."),
+            Cause::TpmOnlyProtector { has_pin: false, .. } => f.write_str("BitLocker is on, but the TPM chip unlocks the system drive by itself. Windows starts with no PIN, so anyone who has this computer gets to the sign-in screen with the drive already unlocked."),
+            Cause::TpmOnlyProtector { has_pin: true, .. } => f.write_str("A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN."),
             Cause::FirewallDomainOff => f.write_str("Windows Firewall is off for the domain network."),
             Cause::FirewallPrivateOff => f.write_str("Windows Firewall is off for the private network."),
             Cause::FirewallPublicOff => f.write_str("Windows Firewall is off for the public network."),
@@ -826,8 +850,34 @@ impl Cause {
             Cause::BitLockerSuspended { home: true },
             Cause::BitLockerConverting { encrypting: true },
             Cause::BitLockerConverting { encrypting: false },
-            Cause::TpmOnlyProtector { has_pin: false },
-            Cause::TpmOnlyProtector { has_pin: true },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Unknown,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Home,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::NoRecoveryKey,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Blocked,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::NotSet,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Allowed,
+            },
+            Cause::TpmOnlyProtector {
+                has_pin: true,
+                startup_pin: StartupPin::Unknown,
+            },
             Cause::FirewallDomainOff,
             Cause::FirewallPrivateOff,
             Cause::FirewallPublicOff,
@@ -1182,6 +1232,19 @@ mod tests {
         let cause: Cause =
             serde_json::from_str(r#"{"kind":"saver_on_the_moon","secs":3}"#).unwrap();
         assert_eq!(cause, Cause::Other);
+    }
+
+    #[test]
+    fn a_tpm_only_cause_of_an_older_client_reads_with_an_unknown_startup_pin() {
+        let cause: Cause =
+            serde_json::from_str(r#"{"kind":"tpm_only_protector","has_pin":false}"#).unwrap();
+        assert_eq!(
+            cause,
+            Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Unknown,
+            }
+        );
     }
 
     #[test]

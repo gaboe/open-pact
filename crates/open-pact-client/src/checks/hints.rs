@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, LogFiles, Pane, browser_name, iso_date};
+use super::cause::{Cause, LogFiles, Pane, StartupPin, browser_name, iso_date};
 use super::fix_command::{EventLog, FixCommand, LOG_MIB_LARGEST, commands_text};
 use super::log_size::{MIB, Room, room};
 
@@ -213,6 +213,43 @@ fn fix(steps: &'static str, pane: Option<Pane>, command: Option<FixCommand>) -> 
     })
 }
 
+/// The fix for a drive that the TPM chip alone unlocks and that has no PIN protector. The button
+/// shows only where nobody set the policy; where Windows already offers the PIN, the page opens.
+fn startup_pin_fix(startup_pin: StartupPin) -> Option<Fix> {
+    let lines = |lines: &[&str]| Cow::Owned(lines.join("\n"));
+    match startup_pin {
+        StartupPin::Unknown => fix(PREBOOT_UNKNOWN_STEPS, None, None),
+        StartupPin::Home => fix(PIN_HOME_STEPS, None, None),
+        StartupPin::NoRecoveryKey => fix(PIN_NO_RECOVERY_KEY_STEPS, None, None),
+        StartupPin::Blocked => fix(PIN_BLOCKED_STEPS, None, None),
+        StartupPin::NotSet => Some(Fix {
+            steps: lines(&[
+                PIN_WHAT_LINE,
+                PIN_SAVE_LINE,
+                PIN_ALLOW_LINE,
+                PIN_KEYBOARD_LINE,
+                PIN_SET_LINE,
+                PIN_RESTART_LINE,
+                PIN_NOT_OFFERED_LINE,
+            ]),
+            pane: Some(Pane::BitLocker),
+            commands: vec![FixCommand::AllowStartupPin],
+        }),
+        StartupPin::Allowed => Some(Fix {
+            steps: lines(&[
+                PIN_WHAT_LINE,
+                PIN_SAVE_LINE,
+                PIN_KEYBOARD_LINE,
+                PIN_SET_LINE,
+                PIN_RESTART_LINE,
+                PIN_NOT_OFFERED_LINE,
+            ]),
+            pane: Some(Pane::BitLocker),
+            commands: Vec::new(),
+        }),
+    }
+}
+
 /// The steps of a cause, when the cause has steps of its own.
 fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) -> Option<Fix> {
     match (check, os, cause) {
@@ -313,8 +350,8 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Windows, Cause::UpdateAgentOff) => fix(AGENT_OFF_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::ReleaseEnded { .. }) => fix(ENDED_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::ReleaseNotListed { .. }) => fix(NOT_LISTED_STEPS, None, None),
-        // No cause of BitLocker offers a command: a protector or a drive changes only by the owner's
-        // own hand in the page of Windows, or by IT.
+        // No command changes a protector or a drive. The one command only lets Windows offer the
+        // startup PIN.
         ("preboot_auth", Os::Windows, Cause::BitLockerOff { .. }) => fix(PREBOOT_OFF_STEPS, None, None),
         ("preboot_auth", Os::Windows, Cause::BitLockerSuspended { home }) => {
             fix(PREBOOT_SUSPENDED_STEPS, Some(bitlocker_pane(*home)), None)
@@ -337,8 +374,8 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Windows, Cause::BitLockerConverting { encrypting: false }) => {
             fix(BL_DECRYPTING_STEPS, None, None)
         }
-        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: false }) => fix(PREBOOT_TPM_STEPS, None, None),
-        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: true }) => fix(PREBOOT_PIN_STEPS, None, None),
+        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: true, .. }) => fix(PREBOOT_PIN_STEPS, None, None),
+        (_, Os::Windows, Cause::TpmOnlyProtector { startup_pin, .. }) => startup_pin_fix(*startup_pin),
         (_, Os::Windows, Cause::FirewallDomainOff | Cause::FirewallPrivateOff | Cause::FirewallPublicOff) => {
             fix(
                 FIREWALL_STEPS,
@@ -1035,8 +1072,9 @@ const AGENT_OFF_STEPS: &str = "The Windows Update agent has automatic updates se
 const UPDATES_DEFAULT_STEPS: &str = "Open Windows Update and select Resume updates if updates are paused. A policy of IT can also turn automatic updates off. Ask IT.";
 const ENDED_STEPS: &str = "This version of Windows no longer gets security updates. Open Windows Update and install the feature update (for example 25H2). If none is offered, tell IT.";
 const NOT_LISTED_STEPS: &str = "This client does not know this version of Windows. Tell IT.";
-// The steps of BitLocker name the pages of Windows. They offer no command: a command that changes a
-// protector can lock the owner out of the drive, and it names a drive that may not be the system drive.
+// The steps of BitLocker name the pages of Windows. No command changes a protector or a drive: a
+// command that does can lock the owner out, and it names a drive that may not be the system drive.
+// The one command only lets Windows offer the startup PIN.
 const BL_OFF_STEPS: &str = "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker for the system drive.";
 const BL_OFF_HOME_STEPS: &str = "Open Settings > Privacy & security > Device encryption and turn it on. If the page is missing, this computer does not support Device encryption on Windows Home. Tell IT.";
 const BL_OFF_PRO_STEPS: &str = "Open BitLocker Drive Encryption and select Turn on BitLocker for the system drive. Save the recovery key where IT tells you. If a policy blocks it, tell IT.";
@@ -1047,7 +1085,17 @@ const BL_DECRYPTING_STEPS: &str = "BitLocker is turning itself off, or its work 
 const BL_PARTIAL_STEPS: &str = "BitLocker is not fully on for the system drive: it is working, its work is paused, or protection is suspended. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. Wait while it shows progress. If its work is paused or protection is suspended, ask IT.";
 const PREBOOT_OFF_STEPS: &str = "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.";
 const PREBOOT_SUSPENDED_STEPS: &str = "BitLocker protection is suspended, so Windows does not ask for the startup PIN. First resume protection for the system drive, as the Disk encryption control says. A PIN that is set stays.";
-const PREBOOT_TPM_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.";
+// The lines of the steps that set a startup PIN. A line is a step of its own for the translation.
+const PIN_WHAT_LINE: &str = "You set a PIN that BitLocker asks for each time this computer starts. It is not the Windows Hello PIN or the account password.";
+const PIN_SAVE_LINE: &str = "First save the recovery key: open BitLocker Drive Encryption, select Back up your recovery key for the system drive, and keep the key outside this computer. If you forget the PIN, only this key opens the drive.";
+const PIN_ALLOW_LINE: &str = "Then select Run as administrator, or run the command below in PowerShell as administrator. It makes Windows offer a startup PIN and changes nothing on the drive.";
+const PIN_SET_LINE: &str = "In BitLocker Drive Encryption, select Change how drive is unlocked at startup for the system drive, then Enter a PIN. Use digits only, 6 to 20 of them, or more than 6 if Windows asks for it.";
+const PIN_KEYBOARD_LINE: &str = "Do not continue on a tablet without a keyboard, or when your only keyboard is a Bluetooth one: you could not type the PIN. Tell IT.";
+const PIN_RESTART_LINE: &str = "Restart the computer and type the PIN. If the number keys do not work, use F1 to F9 for 1 to 9 and F10 for 0. Then run the check again.";
+const PIN_NOT_OFFERED_LINE: &str = "If BitLocker does not offer a PIN, tell IT.";
+const PIN_HOME_STEPS: &str = "Windows Home cannot set a startup PIN. Windows Pro can. Ask IT whether you need Windows Pro or an exception.";
+const PIN_NO_RECOVERY_KEY_STEPS: &str = "The system drive has no BitLocker recovery key, so a forgotten PIN would lock you out for good. Do not set a PIN yet. Ask IT to add a recovery key first.";
+const PIN_BLOCKED_STEPS: &str = "A policy on this computer does not allow a startup PIN. This app does not change a policy that somebody set. Ask IT to change 'Require additional authentication at startup'.";
 const PREBOOT_PIN_STEPS: &str = "A startup PIN is set, but a protector with the TPM chip alone still unlocks the drive. Ask IT to remove the protector with the TPM chip alone, after the PIN works and the recovery key is saved.";
 const PREBOOT_UNKNOWN_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Ask IT to set it. Windows Home cannot set a startup PIN.";
 const FIREWALL_STEPS: &str = "Open Windows Security > Firewall & network protection, select each network that is off, and turn Microsoft Defender Firewall on. Or run the command below in an administrator terminal. A policy or another firewall product can keep it off.";
@@ -2441,13 +2489,19 @@ mod windows_steps_tests {
             (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: false },
+                tpm_only(false, StartupPin::NotSet),
+                "Back up your recovery key",
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                tpm_only(false, StartupPin::Blocked),
                 "Require additional authentication at startup",
             ),
             (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: true },
+                tpm_only(true, StartupPin::Unknown),
                 "Ask IT to remove the protector",
             ),
             (
@@ -2661,17 +2715,39 @@ mod windows_steps_tests {
         let command =
             |check, value, cause: Cause| fix_of(check, value, None, &[cause]).command_text();
         // The card never offers a command that changes a protector, turns BitLocker on, or names a
-        // drive: those steps are for the page of Windows, or for IT.
+        // drive: those steps are for the page of Windows, or for IT. The one command of a BitLocker
+        // cause is `AllowStartupPin`, and only where nobody set the policy (see
+        // `the_only_bitlocker_command_lets_windows_offer_the_pin`).
         for (check, value, cause) in [
             (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: true },
+                tpm_only(true, StartupPin::NotSet),
             ),
             (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: false },
+                tpm_only(false, StartupPin::Allowed),
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                tpm_only(false, StartupPin::Blocked),
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                tpm_only(false, StartupPin::Home),
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                tpm_only(false, StartupPin::NoRecoveryKey),
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                tpm_only(false, StartupPin::Unknown),
             ),
             (
                 "disk_encryption",
@@ -2717,6 +2793,156 @@ mod windows_steps_tests {
             )
             .is_none()
         );
+    }
+
+    fn tpm_only(has_pin: bool, startup_pin: StartupPin) -> Cause {
+        Cause::TpmOnlyProtector {
+            has_pin,
+            startup_pin,
+        }
+    }
+
+    fn startup_pin_fix_of(has_pin: bool, startup_pin: StartupPin) -> Fix {
+        fix_of(
+            "preboot_auth",
+            "hardware_only",
+            None,
+            &[tpm_only(has_pin, startup_pin)],
+        )
+    }
+
+    #[test]
+    fn the_only_bitlocker_command_lets_windows_offer_the_pin() {
+        // Where nobody set the policy: the button, the page, and the one guarded block of the copy box.
+        let not_set = startup_pin_fix_of(false, StartupPin::NotSet);
+        assert_eq!(not_set.commands, [FixCommand::AllowStartupPin]);
+        assert_eq!(not_set.pane, Some(Pane::BitLocker));
+        let copied = not_set.command_text().unwrap();
+        assert_eq!(copied.lines().count(), 1);
+        assert!(
+            copied.contains("-notcontains 'UseAdvancedStartup'"),
+            "{copied}"
+        );
+        // Each step is a line of its own, so that the app words each one by itself.
+        assert_eq!(not_set.steps.lines().count(), 7, "{}", not_set.steps);
+        assert!(not_set.steps.contains("Run as administrator"));
+        assert!(not_set.steps.contains("in PowerShell as administrator"));
+        assert!(!not_set.steps.contains("administrator terminal"));
+        // Where Windows offers the PIN already: the page and no command.
+        let allowed = startup_pin_fix_of(false, StartupPin::Allowed);
+        assert!(allowed.commands.is_empty());
+        assert_eq!(allowed.pane, Some(Pane::BitLocker));
+        assert_eq!(allowed.steps.lines().count(), 6, "{}", allowed.steps);
+        assert!(!allowed.steps.contains("Run as administrator"));
+        // The keyboard warning stands before the line that sets the PIN, in both lists, and names
+        // the Bluetooth keyboard too.
+        for steps in [&not_set.steps, &allowed.steps] {
+            let lines: Vec<&str> = steps.lines().collect();
+            let warning = lines
+                .iter()
+                .position(|line| line.contains("Bluetooth"))
+                .expect("the warning");
+            let set = lines
+                .iter()
+                .position(|line| line.contains("Enter a PIN"))
+                .expect("the line that sets the PIN");
+            assert_eq!(warning + 1, set, "{steps}");
+            assert!(
+                lines[warning].contains("tablet without a keyboard"),
+                "{steps}"
+            );
+            assert_eq!(
+                lines.last(),
+                Some(&"If BitLocker does not offer a PIN, tell IT.")
+            );
+        }
+        // Every other state, and a PIN beside the TPM protector: neither a command nor a page.
+        for fix in [
+            startup_pin_fix_of(false, StartupPin::Home),
+            startup_pin_fix_of(false, StartupPin::NoRecoveryKey),
+            startup_pin_fix_of(false, StartupPin::Blocked),
+            startup_pin_fix_of(false, StartupPin::Unknown),
+            startup_pin_fix_of(true, StartupPin::NotSet),
+            startup_pin_fix_of(true, StartupPin::Allowed),
+        ] {
+            assert!(fix.commands.is_empty() && fix.pane.is_none(), "{fix:?}");
+        }
+        // No BitLocker cause, with any state, gets a text with a protector command or a drive.
+        let mut causes = vec![
+            Cause::BitLockerOff { home: false },
+            Cause::BitLockerOff { home: true },
+            Cause::BitLockerSuspended { home: false },
+            Cause::BitLockerSuspended { home: true },
+            Cause::BitLockerConverting { encrypting: true },
+            Cause::BitLockerConverting { encrypting: false },
+        ];
+        for startup_pin in [
+            StartupPin::Unknown,
+            StartupPin::Home,
+            StartupPin::NoRecoveryKey,
+            StartupPin::Blocked,
+            StartupPin::NotSet,
+            StartupPin::Allowed,
+        ] {
+            causes.push(tpm_only(false, startup_pin));
+            causes.push(tpm_only(true, startup_pin));
+        }
+        for cause in causes {
+            // The causes of a TPM-only drive come from the startup control only.
+            let checks: &[&str] = if matches!(cause, Cause::TpmOnlyProtector { .. }) {
+                &["preboot_auth"]
+            } else {
+                &["preboot_auth", "disk_encryption"]
+            };
+            for check in checks {
+                let Some(fix) = fix_for_rule(
+                    &format!("builtin:{check}@1"),
+                    check,
+                    "hardware_only",
+                    Os::Windows,
+                    None,
+                    std::slice::from_ref(&cause),
+                ) else {
+                    continue;
+                };
+                let check = *check;
+                let command = fix.command_text().unwrap_or_default();
+                for banned in ["manage-bde", "protectors", "C:"] {
+                    assert!(!command.contains(banned), "{cause:?}: {command}");
+                    assert!(!fix.steps.contains(banned), "{cause:?}: {}", fix.steps);
+                }
+                let allowed = matches!(
+                    cause,
+                    Cause::TpmOnlyProtector {
+                        has_pin: false,
+                        startup_pin: StartupPin::NotSet
+                    }
+                );
+                assert_eq!(
+                    fix.commands.is_empty(),
+                    !(allowed && check == "preboot_auth"),
+                    "{cause:?} {check}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_steps_of_a_startup_pin_say_to_save_the_recovery_key_before_the_change() {
+        for fix in [
+            startup_pin_fix_of(false, StartupPin::NotSet),
+            startup_pin_fix_of(false, StartupPin::Allowed),
+        ] {
+            let lines: Vec<&str> = fix.steps.lines().collect();
+            assert!(
+                lines[1].starts_with("First save the recovery key"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[1].contains("only this key opens the drive"),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

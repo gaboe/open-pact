@@ -533,8 +533,13 @@ pub fn manifest_why() -> open_pact_core::Manifest {
         "{ integer = { min = 0, max = 128 }, values = [\"none\"] }",
         "{ min = 10 }",
     );
+    let preboot = manifest_control(
+        "preboot_auth",
+        r#"["user_secret", "hardware_only", "none", "unknown"]"#,
+        r#""user_secret""#,
+    );
     open_pact_core::Manifest::parse(
-        manifest_text(&format!("{lock}{audit}{log}{pslog}{password}")).as_bytes(),
+        manifest_text(&format!("{lock}{audit}{log}{pslog}{password}{preboot}")).as_bytes(),
     )
     .expect("a fictional manifest")
 }
@@ -808,6 +813,41 @@ pub fn why_pslog_check() -> ClaimReport {
         "powershell_logging",
         ControlValue::from("off"),
         vec![open_pact_client::Cause::ScriptBlockLoggingNotSet],
+    )
+}
+
+/// A Windows drive that the TPM chip alone unlocks: the card says why, and the steps start with the
+/// recovery key. `why_pin_check` and `why_pin_allowed_check` set what the policy allows.
+pub fn report_why_pin() -> Report {
+    why_report(
+        Os::Windows,
+        "preboot_auth = hardware_only, user_secret required",
+        "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Ask IT to set it.",
+        "preboot_auth",
+        ControlValue::from("hardware_only"),
+    )
+}
+
+/// The check of `report_why_pin`: nobody set the policy, so Windows offers no startup PIN, and the
+/// card has the button that lets it offer one.
+pub fn why_pin_check() -> ClaimReport {
+    pin_check(open_pact_client::StartupPin::NotSet)
+}
+
+/// The check of `report_why_pin` after the button: Windows offers the PIN, and only the owner's
+/// step in the BitLocker window is left.
+pub fn why_pin_allowed_check() -> ClaimReport {
+    pin_check(open_pact_client::StartupPin::Allowed)
+}
+
+fn pin_check(startup_pin: open_pact_client::StartupPin) -> ClaimReport {
+    why_check(
+        "preboot_auth",
+        ControlValue::from("hardware_only"),
+        vec![open_pact_client::Cause::TpmOnlyProtector {
+            has_pin: false,
+            startup_pin,
+        }],
     )
 }
 

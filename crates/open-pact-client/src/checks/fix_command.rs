@@ -8,6 +8,8 @@ use std::borrow::Cow;
 
 use open_pact_core::ControlValue;
 
+use super::cause::Pane;
+
 /// One fix command that a card can show. The list is closed, as `Pane` is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixCommand {
@@ -38,6 +40,9 @@ pub enum FixCommand {
     Gatekeeper,
     /// macOS: turns System Integrity Protection on, in the Terminal of Recovery.
     Sip,
+    /// Windows: sets the policy that lets Windows offer a BitLocker startup PIN. It changes no
+    /// protector and no drive: the owner sets the PIN in the BitLocker window, which opens next.
+    AllowStartupPin,
 }
 
 /// The smallest and the largest size that `LogSize` sets, in megabytes. The largest keeps the size
@@ -61,6 +66,37 @@ pub fn log_guard(log: EventLog, mib: u32) -> String {
         "& {{ $m = (Get-WinEvent -ListLog {} -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt {})",
         log.name(),
         log_bytes(mib)
+    )
+}
+
+/// The PowerShell of the guard of `AllowStartupPin`: the statements that put the value names of the
+/// key of the policy in `$n`, and the condition under which the six writes run, which is that the
+/// switch `UseAdvancedStartup` is not among the names. The decision is by the name, so a value of
+/// any type, an empty one too, is a policy that somebody set, and a key that is missing has no
+/// names. Another administrator can write the policy between this read and the writes, a few
+/// milliseconds apart; that window is accepted. The Run button uses it.
+pub fn startup_pin_guard() -> (String, String) {
+    (
+        format!(
+            "$n = @(); $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('{FVE_SUBKEY}'); if ($null -ne $k) {{ $n = $k.GetValueNames(); $k.Close() }}"
+        ),
+        format!("$n -notcontains '{FVE_POLICY_SWITCH}'"),
+    )
+}
+
+/// The copy box of `AllowStartupPin`: one line that opens the policy key and writes the six values
+/// only where the switch `UseAdvancedStartup` is not among the value names, the same condition as the
+/// Run button. `$ErrorActionPreference = 'Stop'` ends the block at the first error of a read or a
+/// write, so no later value is written after it. The values are those of `FVE_VALUES`, as the
+/// button's steps are.
+fn startup_pin_copy() -> String {
+    let writes: Vec<String> = FVE_VALUES
+        .iter()
+        .map(|(name, data)| format!("$k.SetValue('{name}', {data}, 'DWord')"))
+        .collect();
+    format!(
+        "& {{ $ErrorActionPreference = 'Stop'; $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('{FVE_SUBKEY}'); if ($k.GetValueNames() -notcontains '{FVE_POLICY_SWITCH}') {{ {} }}; $k.Close() }}",
+        writes.join("; ")
     )
 }
 
@@ -153,6 +189,25 @@ pub enum FixRun {
 
 const SYSTEM_POLICY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const WINLOGON: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+/// The key of the policy "Require additional authentication at startup".
+const FVE: &str = r"HKLM\SOFTWARE\Policies\Microsoft\FVE";
+/// The same key as `FVE`, without the hive, as the registry API of .NET names it.
+const FVE_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\FVE";
+/// The value that says whether the policy is set. The last step writes it, so a run that stops
+/// halfway leaves the policy not set, and the button works again. The script reads it first.
+const FVE_POLICY_SWITCH: &str = "UseAdvancedStartup";
+/// The values of `AllowStartupPin`, in the order of their steps. Each is a `REG_DWORD`. The TPM
+/// alone and the PIN are optional, so that the way back to no PIN stays open. The two options with a
+/// startup key are not allowed: a key on a USB drive reads as `unknown` in the check, and the
+/// Windows window cannot set the key with the PIN.
+const FVE_VALUES: [(&str, &str); 6] = [
+    ("EnableBDEWithNoTPM", "0"),
+    ("UseTPM", "2"),
+    ("UseTPMPIN", "2"),
+    ("UseTPMKey", "0"),
+    ("UseTPMKeyPIN", "0"),
+    (FVE_POLICY_SWITCH, "1"),
+];
 
 impl FixCommand {
     /// Every command once, with a lock time for `LockPolicy`.
@@ -174,7 +229,23 @@ impl FixCommand {
                 log: EventLog::Security,
                 mib: 1024,
             },
+            FixCommand::AllowStartupPin,
         ]
+    }
+
+    /// The page of the system settings that opens after the command ran, where the owner does the
+    /// step that the command only made possible.
+    pub fn continues_in(&self) -> Option<Pane> {
+        match self {
+            FixCommand::AllowStartupPin => Some(Pane::BitLocker),
+            _ => None,
+        }
+    }
+
+    /// Whether the owner must tell the app that the recovery key is saved before the command runs.
+    /// The app cannot prove it: the answer is the only evidence, and it never sees the key.
+    pub fn needs_recovery_key(&self) -> bool {
+        matches!(self, FixCommand::AllowStartupPin)
     }
 
     /// Whether the command needs a restart before it takes effect. The lock time of a machine policy
@@ -315,6 +386,15 @@ impl FixCommand {
                     ])
                     .collect(),
             }],
+            FixCommand::AllowStartupPin => FVE_VALUES
+                .iter()
+                .map(|(name, data)| {
+                    Step::new(
+                        Tool::Reg,
+                        &["add", FVE, "/v", name, "/t", "REG_DWORD", "/d", data, "/f"],
+                    )
+                })
+                .collect(),
             FixCommand::SecureBootFirmware => {
                 vec![Step::new(Tool::Shutdown, &["/r", "/fw", "/t", "0"])]
             }
@@ -323,9 +403,13 @@ impl FixCommand {
         }
     }
 
-    /// The text of the copy box, one line for each step. It is rendered from `steps`, so the card
-    /// text and the run path cannot drift.
+    /// The text of the copy box, one line for each step. The startup PIN is the one exception: its
+    /// line is `startup_pin_copy`, written from the values of its steps, and no step is formatted for
+    /// it. So the card text and the run path cannot drift.
     pub fn text(&self) -> String {
+        if *self == FixCommand::AllowStartupPin {
+            return startup_pin_copy();
+        }
         let lines = self.steps().iter().map(Step::text).collect::<Vec<_>>();
         match self {
             // The command that raises a size is a guarded PowerShell line, as the button runs it, so
@@ -348,7 +432,8 @@ impl FixCommand {
             | FixCommand::AuditCommandLine
             | FixCommand::LockPolicy { .. }
             | FixCommand::PasswordLength { .. }
-            | FixCommand::LogSize { .. } => FixRun::Elevated,
+            | FixCommand::LogSize { .. }
+            | FixCommand::AllowStartupPin => FixRun::Elevated,
             FixCommand::UpdatesPolicy
             | FixCommand::Firewall
             | FixCommand::Signatures
@@ -409,7 +494,13 @@ mod tests {
             FixCommand::Sip => 10,
             FixCommand::PasswordLength { .. } => 11,
             FixCommand::LogSize { .. } => 12,
+            FixCommand::AllowStartupPin => 13,
         }
+    }
+
+    /// The copy box of the startup PIN command, as one line.
+    fn fve_golden() -> &'static str {
+        r#"& { $ErrorActionPreference = 'Stop'; $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Policies\Microsoft\FVE'); if ($k.GetValueNames() -notcontains 'UseAdvancedStartup') { $k.SetValue('EnableBDEWithNoTPM', 0, 'DWord'); $k.SetValue('UseTPM', 2, 'DWord'); $k.SetValue('UseTPMPIN', 2, 'DWord'); $k.SetValue('UseTPMKey', 0, 'DWord'); $k.SetValue('UseTPMKeyPIN', 0, 'DWord'); $k.SetValue('UseAdvancedStartup', 1, 'DWord') }; $k.Close() }"#
     }
 
     #[test]
@@ -440,6 +531,7 @@ mod tests {
                 "csrutil enable",
                 "net accounts /minpwlen:10",
                 "& { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 1073741824) { wevtutil sl Security /ms:1073741824 } }",
+                fve_golden(),
             ]
         );
     }
@@ -462,8 +554,87 @@ mod tests {
                     log: EventLog::Security,
                     mib: 1024
                 },
+                FixCommand::AllowStartupPin,
             ]
         );
+    }
+
+    #[test]
+    fn the_startup_pin_command_writes_the_policy_switch_last_and_names_no_drive_or_protector() {
+        let steps = FixCommand::AllowStartupPin.steps();
+        assert_eq!(steps.len(), 6);
+        let written: Vec<(&str, &str)> = steps
+            .iter()
+            .map(|step| {
+                assert_eq!(step.tool, Tool::Reg);
+                (&*step.args[3], &*step.args[7])
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                ("EnableBDEWithNoTPM", "0"),
+                ("UseTPM", "2"),
+                ("UseTPMPIN", "2"),
+                ("UseTPMKey", "0"),
+                ("UseTPMKeyPIN", "0"),
+                ("UseAdvancedStartup", "1"),
+            ]
+        );
+        let text = FixCommand::AllowStartupPin.text();
+        for banned in ["manage-bde", "protectors", "C:", "-delete", "-add"] {
+            assert!(!text.contains(banned), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_copied_startup_pin_command_is_one_line_that_stops_at_the_first_error() {
+        let text = FixCommand::AllowStartupPin.text();
+        // One line, one block: a paste cannot run a write outside the guard.
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert_eq!(text, fve_golden());
+        // The error stop comes first, so a failed read or write ends the block.
+        assert!(
+            text.starts_with("& { $ErrorActionPreference = 'Stop'; "),
+            "{text}"
+        );
+        // The six writes are .NET calls, and none is a `reg` program.
+        assert_eq!(text.matches("SetValue(").count(), 6, "{text}");
+        assert!(!text.contains("reg"), "{text}");
+        // The decision is by the name of the value, in the key as .NET names it.
+        assert!(
+            text.contains("if ($k.GetValueNames() -notcontains 'UseAdvancedStartup') { "),
+            "{text}"
+        );
+        assert_eq!(format!(r"HKLM\{FVE_SUBKEY}"), FVE);
+        // The Run button reads the value names with OpenSubKey; the copied line uses CreateSubKey.
+        let (read, condition) = startup_pin_guard();
+        assert!(
+            condition.contains("-notcontains 'UseAdvancedStartup'"),
+            "{condition}"
+        );
+        assert!(read.contains("GetValueNames()"), "{read}");
+        assert!(!read.contains("GetValue("), "{read}");
+    }
+
+    #[test]
+    fn only_the_startup_pin_command_continues_in_a_page_and_asks_for_the_recovery_key() {
+        let commands = FixCommand::examples();
+        let pages: Vec<FixCommand> = commands
+            .iter()
+            .copied()
+            .filter(|command| command.continues_in().is_some())
+            .collect();
+        assert_eq!(pages, [FixCommand::AllowStartupPin]);
+        assert_eq!(
+            FixCommand::AllowStartupPin.continues_in(),
+            Some(Pane::BitLocker)
+        );
+        let asked: Vec<FixCommand> = commands
+            .into_iter()
+            .filter(FixCommand::needs_recovery_key)
+            .collect();
+        assert_eq!(asked, [FixCommand::AllowStartupPin]);
     }
 
     #[test]

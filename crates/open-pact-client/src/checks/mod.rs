@@ -36,8 +36,10 @@ use serde::{Deserialize, Serialize};
 use crate::device_config::DeviceConfig;
 
 pub(crate) use cause::lenient_causes;
-pub use cause::{Cause, LogFile, LogFiles, Pane, PowerSource};
-pub use fix_command::{EventLog, FixCommand, FixRun, Step, Tool, commands_text, log_guard};
+pub use cause::{Cause, LogFile, LogFiles, Pane, PowerSource, StartupPin};
+pub use fix_command::{
+    EventLog, FixCommand, FixRun, Step, Tool, commands_text, log_guard, startup_pin_guard,
+};
 pub use hints::{
     Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring,
 };

@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 #[cfg(test)]
 use super::buckets;
 use super::buckets::Lock;
-use super::cause::{LogFile, LogFiles};
+use super::cause::{LogFile, LogFiles, StartupPin};
 use super::{Cause, Reading, cause};
 use open_pact_core::ControlValue;
 use time::Date;
@@ -258,9 +258,15 @@ pub fn disk_encryption() -> Reading {
 /// Whether this is Windows Home, which has Device encryption and no BitLocker panel: the edition
 /// of the `os` read is `Core`, `CoreN`, `CoreSingleLanguage` or `CoreCountrySpecific`.
 fn is_home() -> bool {
+    edition().is_some_and(|edition| edition.starts_with("Core"))
+}
+
+/// The edition of the `os` read, or `None` when the read gave none: a rule that needs the edition
+/// then has no evidence for it.
+fn edition() -> Option<&'static str> {
     value("os")
         .and_then(|data| data.split('|').nth(2))
-        .is_some_and(|edition| edition.starts_with("Core"))
+        .filter(|edition| !edition.is_empty())
 }
 
 /// What the Shell code of the system drive says about a drive that is not fully encrypted.
@@ -524,7 +530,18 @@ pub fn preboot_auth() -> Reading {
             let has_pin = raw
                 .split_once('|')
                 .is_some_and(|(_, types)| types.split(',').any(|t| matches!(t, "4" | "6")));
-            vec![Cause::TpmOnlyProtector { has_pin }]
+            // Whether Windows offers the owner a startup PIN; a run that read no policy says unknown.
+            // The first rule of the PIN is the edition, so an edition that could not be read is no
+            // evidence that this is not Windows Home.
+            let startup_pin = if edition().is_none() {
+                StartupPin::Unknown
+            } else {
+                logic::security::startup_pin(is_home(), raw, value("fve_startup"))
+            };
+            vec![Cause::TpmOnlyProtector {
+                has_pin,
+                startup_pin,
+            }]
         }
         _ => Vec::new(),
     };
@@ -1541,6 +1558,7 @@ mod tests {
             "os",
             "patch_date",
             "preboot",
+            "fve_startup",
             "signature_days",
             "full_scan_days",
             "signature_date",
@@ -3203,6 +3221,7 @@ mod timestamp_pins {
 #[cfg(test)]
 mod why_tests {
     use super::*;
+    use crate::checks::StartupPin;
     use contract_adapter::with_values;
 
     fn read(check: fn() -> Reading, batch: &str) -> Reading {
@@ -3347,19 +3366,66 @@ mod why_tests {
             causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t4\n"),
             vec![Cause::BitLockerConverting { encrypting: false }]
         );
+        // A run that read no policy says unknown.
         assert_eq!(
             preboot("1|1,3"),
-            vec![Cause::TpmOnlyProtector { has_pin: false }]
+            vec![Cause::TpmOnlyProtector {
+                has_pin: false,
+                startup_pin: StartupPin::Unknown
+            }]
         );
         assert_eq!(
             preboot("1|1,4,3"),
-            vec![Cause::TpmOnlyProtector { has_pin: true }]
+            vec![Cause::TpmOnlyProtector {
+                has_pin: true,
+                startup_pin: StartupPin::Unknown
+            }]
         );
         assert!(preboot("1|4,3").is_empty());
         assert_eq!(
             causes(preboot_auth, "admin\t0\npreboot\tunknown\n"),
             vec![Cause::NeedsAdmin]
         );
+    }
+
+    #[test]
+    fn a_tpm_only_drive_says_whether_windows_offers_a_startup_pin() {
+        const PRO: &str = "os\t26100|24H2|Professional|Client\n";
+        let pin = |os: &str, preboot: &str, policy: &str| {
+            let batch = format!("admin\t1\n{os}preboot\t{preboot}\nfve_startup\t{policy}\n");
+            causes(preboot_auth, &batch)
+        };
+        let with = |has_pin, startup_pin| {
+            vec![Cause::TpmOnlyProtector {
+                has_pin,
+                startup_pin,
+            }]
+        };
+        assert_eq!(pin(PRO, "1|1,3", "||||"), with(false, StartupPin::NotSet));
+        assert_eq!(
+            pin(PRO, "1|1,3", "1|2|2|0|0"),
+            with(false, StartupPin::Allowed)
+        );
+        assert_eq!(pin(PRO, "1|1,3", "0||||"), with(false, StartupPin::Blocked));
+        assert_eq!(
+            pin(PRO, "1|1", "||||"),
+            with(false, StartupPin::NoRecoveryKey)
+        );
+        assert_eq!(pin(PRO, "1|1,3", "||||!"), with(false, StartupPin::Unknown));
+        // An edition that could not be read is no evidence that this is not Windows Home: the
+        // state is unknown, not "not set", so no button shows.
+        assert_eq!(pin("", "1|1,3", "||||"), with(false, StartupPin::Unknown));
+        assert_eq!(
+            pin("os\t26100|24H2||Client\n", "1|1,3", "||||"),
+            with(false, StartupPin::Unknown)
+        );
+        // Windows Home has no startup PIN, whatever a policy says.
+        assert_eq!(
+            pin("os\t26100|24H2|Core|Client\n", "1|1,3", "||||"),
+            with(false, StartupPin::Home)
+        );
+        // The PIN beside the TPM protector keeps its own card.
+        assert_eq!(pin(PRO, "1|1,4,3", "||||"), with(true, StartupPin::NotSet));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::update::{
     windows_system_folder,
 };
 use crate::{CommandLog, End, Runner};
-use open_pact_client::{FixCommand, FixRun, Tool, log_guard};
+use open_pact_client::{FixCommand, FixRun, Tool, log_guard, startup_pin_guard};
 use open_pact_core::ControlValue;
 use std::path::Path;
 use std::time::Duration;
@@ -25,8 +25,9 @@ const PROMPT_TIME: Duration = Duration::from_secs(300);
 pub enum Ran {
     /// Every step ended with 0, and a step wrote.
     Done,
-    /// Every command of the script found its setting already as strict as the rule, so the script
-    /// wrote nothing and ended with `NOTHING_WRITTEN`. No restart is due.
+    /// Every command of the script kept a setting that was already there: a value as strict as the
+    /// rule, or, for the startup PIN, a policy switch that somebody set. So the script wrote nothing
+    /// and ended with `NOTHING_WRITTEN`. No restart is due.
     NothingWritten,
     /// The script could not read the current value of its one guarded command, so it wrote nothing
     /// and ended with `COULD_NOT_READ`. The window says so and checks again.
@@ -54,8 +55,8 @@ fn windows_file(tool: Tool) -> Option<&'static str> {
     }
 }
 
-/// The exit code of a script that wrote nothing because every guarded command found its setting
-/// already as strict as the rule. The tools of the steps end with 0, 1 or 2, so 200 is no code of
+/// The exit code of a script that wrote nothing because every guarded command kept a setting that
+/// was already there: a value as strict as the rule, or a startup policy switch that exists. The tools of the steps end with 0, 1 or 2, so 200 is no code of
 /// theirs. A script that mixes a guarded command that skipped with another command that wrote ends
 /// with 0, so the restart note of the lock may show for a skipped lock; no card holds both.
 pub const NOTHING_WRITTEN: i32 = 200;
@@ -74,11 +75,22 @@ fn password_read() -> String {
     )
 }
 
-/// The script lines that put the inactivity limit of this computer in `$now`. A missing key or
-/// value gives `$null`, which runs the step. A read that fails ends the script with `COULD_NOT_READ`.
-fn lock_read() -> String {
+/// The script lines that put one registry value of the machine hive in the variable `$variable`.
+/// A missing key or value gives `$null`. A read that fails (not a missing key or value) ends the
+/// script with `COULD_NOT_READ`.
+fn registry_read(variable: &str, key: &str, value: &str) -> String {
     format!(
-        "$now = $null\ntry {{\n$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System')\nif ($null -ne $key) {{ $now = $key.GetValue('InactivityTimeoutSecs'); $key.Close() }}\n}} catch {{ exit {COULD_NOT_READ} }}"
+        "${variable} = $null\ntry {{\n$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('{key}')\nif ($null -ne $key) {{ ${variable} = $key.GetValue('{value}'); $key.Close() }}\n}} catch {{ exit {COULD_NOT_READ} }}"
+    )
+}
+
+/// The script lines that put the inactivity limit of this computer in `$now`. A missing key or
+/// value gives `$null`, which runs the step.
+fn lock_read() -> String {
+    registry_read(
+        "now",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        "InactivityTimeoutSecs",
     )
 }
 
@@ -99,6 +111,18 @@ fn guard(command: &FixCommand) -> Option<(String, String)> {
         // property on a computer, and `net accounts` prints a text of the language of the system.
         FixCommand::PasswordLength { chars } => {
             Some((password_read(), format!("$min -lt {chars}")))
+        }
+        // The policy of the startup authentication: written only where the switch is not among the
+        // value names of its key, whatever the type or the content of a value, so a policy that
+        // appeared after the check, or one that a company set, is never overwritten. The read tests
+        // the names of the copied line, which opens the key with CreateSubKey; the button opens it with
+        // OpenSubKey. A read that throws ends the script with `COULD_NOT_READ`.
+        FixCommand::AllowStartupPin => {
+            let (read, condition) = startup_pin_guard();
+            Some((
+                format!("try {{\n{read}\n}} catch {{ exit {COULD_NOT_READ} }}"),
+                condition,
+            ))
         }
         _ => None,
     }
@@ -324,6 +348,43 @@ mod tests {
     }
 
     #[test]
+    fn the_script_of_the_startup_pin_command_writes_only_where_no_policy_is_set() {
+        let script = script_of(&[FixCommand::AllowStartupPin]);
+        let reg = |name: &str, data: &str| {
+            format!(
+                "& 'C:\\Windows\\System32\\reg.exe' 'add' 'HKLM\\SOFTWARE\\Policies\\Microsoft\\FVE' '/v' '{name}' '/t' 'REG_DWORD' '/d' '{data}' '/f'\n\
+                 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+            )
+        };
+        let expected = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $wrote = $false\n\
+             try {{\n\
+             $n = @(); $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Policies\\Microsoft\\FVE'); if ($null -ne $k) {{ $n = $k.GetValueNames(); $k.Close() }}\n\
+             }} catch {{ exit 201 }}\n\
+             if ($n -notcontains 'UseAdvancedStartup') {{\n\
+             {}{}{}{}{}{}\
+             $wrote = $true\n\
+             }}\n\
+             if (-not $wrote) {{ exit 200 }}\n\
+             exit 0",
+            reg("EnableBDEWithNoTPM", "0"),
+            reg("UseTPM", "2"),
+            reg("UseTPMPIN", "2"),
+            reg("UseTPMKey", "0"),
+            reg("UseTPMKeyPIN", "0"),
+            reg("UseAdvancedStartup", "1"),
+        );
+        assert_eq!(script, expected);
+        // The policy switch is the last write, so a run that stops halfway leaves it not set.
+        let switch = script.find("'UseAdvancedStartup' '/t'").unwrap();
+        assert!(script[switch..].find("'/v'").is_none(), "{script}");
+        // Every step runs the full path of reg.exe: nothing else is started.
+        assert_eq!(script.matches("& '").count(), 6, "{script}");
+        assert_eq!(script.matches("reg.exe' 'add'").count(), 6, "{script}");
+    }
+
+    #[test]
     fn a_fresh_reading_that_meets_the_limit_leaves_the_command_out() {
         let read = |value: ControlValue| move |_: &str| Some(value.clone());
         let lock = FixCommand::LockPolicy { secs: 300 };
@@ -417,6 +478,7 @@ mod tests {
         for command in [
             FixCommand::LockPolicy { secs: 300 },
             FixCommand::PasswordLength { chars: 10 },
+            FixCommand::AllowStartupPin,
         ] {
             assert!(
                 script_of(&[command]).contains("if (-not $wrote) { exit 200 }\nexit 0"),

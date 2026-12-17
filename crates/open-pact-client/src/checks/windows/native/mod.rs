@@ -87,6 +87,7 @@ const SECTIONS: &[Section] = &[
     ("firewall", firewall::read),
     ("antimalware", security_sections::antimalware),
     ("preboot", security_sections::preboot),
+    ("fve_startup", registry_sections::fve_startup),
     ("defender_ages", security_sections::defender_ages),
     ("defender_state", security_sections::defender_state),
     ("uptime", security_sections::uptime),

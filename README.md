@@ -458,7 +458,7 @@ Windows collects the controls in one cached batch of native reads. A missing sou
 | `work_account` | Administrators SID in token groups, including UAC deny-only groups. SYSTEM uses the active console user token | Own token, or SYSTEM for the console token |
 | `uptime_days` | Whole days since `Win32_OperatingSystem.LastBootUpTime` | CIM read access |
 | `password_min_length` | Minimum password length of the local account policy (`NetUserModalsGet`); 0 means `none` | Device user |
-| `preboot_auth` | OS-volume BitLocker protection and numeric key-protector types; recovery passwords do not establish the startup method | SYSTEM or elevated administrator |
+| `preboot_auth` | OS-volume BitLocker protection and numeric key-protector types; recovery passwords do not establish the startup method. For the card of a TPM-only drive it also reads the startup authentication policy (`HKLM\SOFTWARE\Policies\Microsoft\FVE`), which never changes the value | SYSTEM or elevated administrator |
 | `antimalware_signature_age_days` | Defender `AntivirusSignatureLastUpdated` | Defender status read access |
 | `antimalware_full_scan_age_days` | Defender `FullScanEndTime`; absent date means `unknown` | Defender status read access |
 | `web_protection` | Explorer SmartScreen plus Chrome, Edge, Brave, and Firefox preferences and HKLM/HKCU policies | Registry and browser-profile read access |

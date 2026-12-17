@@ -156,6 +156,17 @@ pub(super) struct ItemExtra {
     pub changes_button: bool,
 }
 
+/// What one card needs from the draw besides its item.
+#[derive(Clone, Copy)]
+struct CardDraw {
+    /// Another card has the same deadline note, so this one leaves it out.
+    hide_note: bool,
+    /// The run button takes the focus: the question of the recovery key was declined.
+    refocus_run: bool,
+    /// The "Not yet" button takes the focus: the question just opened.
+    focus_question: bool,
+}
+
 /// The extras of one listed item, and its title without the fingerprint that moved to the detail.
 /// The changes button opens the comparison of the local manifest with the manifest the gateway
 /// enforces now, so it belongs only to a card that names that very manifest: `comparable` is the
@@ -322,6 +333,9 @@ impl AppView {
     pub(super) fn status_content(&mut self, status: &Arc<Report>, cx: &mut Context<Self>) -> Div {
         // A check just ended: the focus comes back to the Check now button, once.
         let refocus_check = std::mem::take(&mut self.refocus_check);
+        // The two focus requests of the question of the recovery key are met by this draw only.
+        let refocus_run = std::mem::take(&mut self.refocus_run);
+        let focus_question = std::mem::take(&mut self.focus_question);
         let w = self.lang.words();
         let status: &Report = status;
         if status.approval.state == Some(DeviceStatus::Revoked) {
@@ -924,6 +938,14 @@ impl AppView {
             );
         }
 
+        // The question of the recovery key belongs to a card that has its command. A card that is
+        // gone takes the question with it; the two focus requests are met by the next draw only.
+        let asks_recovery = |item: &IssueView| {
+            item.commands
+                .iter()
+                .any(open_pact_client::FixCommand::needs_recovery_key)
+        };
+        let recovery_card = shown.iter().any(asks_recovery);
         // One card per item to fix.
         for (i, item) in shown.iter().enumerate() {
             // The note of the item that ends first stands under the hero; a note of the same words in
@@ -931,7 +953,12 @@ impl AppView {
             let hide_note = soonest.is_some_and(|first| {
                 first == i || (item.deadline.is_some() && item.note == shown[first].note)
             });
-            view = view.child(self.item_card(status, i, item, &extras[i], hide_note, cx));
+            let draw = CardDraw {
+                hide_note,
+                refocus_run,
+                focus_question,
+            };
+            view = view.child(self.item_card(status, i, item, &extras[i], draw, cx));
         }
 
         if let Some(check) = last_check.filter(|check| !check.accepted) {
@@ -1038,6 +1065,10 @@ impl AppView {
                 every_card = every_card.child(note(library_text(w, limitation)));
             }
             view = view.child(every_card);
+        }
+        // A card that is gone takes its question with it, so that it does not come back with the card.
+        if !recovery_card {
+            self.recovery_asked = false;
         }
         view.child(
             card()
@@ -1240,7 +1271,11 @@ impl AppView {
         index: usize,
         item: &IssueView,
         extra: &ItemExtra,
-        hide_note: bool,
+        CardDraw {
+            hide_note,
+            refocus_run,
+            focus_question,
+        }: CardDraw,
         cx: &mut Context<Self>,
     ) -> Div {
         let w = self.lang.words();
@@ -1470,25 +1505,111 @@ impl AppView {
             let to_copy = command.clone();
             // The button runs the very values that the copy box shows, and only when the app runs
             // every one of them (a copy-only command stays in the box).
-            let run_button = item
+            // A command that needs the recovery key asks first: the click opens the question, and
+            // only "Yes, it is saved" starts the run.
+            let asks = item
                 .commands
                 .iter()
-                .all(|command| command.run() == open_pact_client::FixRun::Elevated)
+                .any(open_pact_client::FixCommand::needs_recovery_key);
+            let asking = asks && self.recovery_asked;
+            let runnable = item
+                .commands
+                .iter()
+                .all(|command| command.run() == open_pact_client::FixRun::Elevated);
+            let run_button = runnable
                 .then(|| {
                     let commands = item.commands.clone();
                     let label = w.issue.run_command;
                     let button = Button::new(("run-command", index))
                         .label(label)
                         .small()
-                        .debug_selector(move || format!("run-command-{index}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start(Operation::RunFix(commands.clone()), cx);
-                        }));
-                    self.in_view(format!("run-command-{index}"), button, cx)
+                        .debug_selector(move || format!("run-command-{index}"));
+                    let view = cx.entity();
+                    let run = FocusingButton {
+                        id: ElementId::from(("run-command", index)),
+                        button,
+                        focus_now: refocus_run && asks,
+                        focus_on_click: false,
+                        on_click: Box::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            view.update(cx, |this, cx| {
+                                if asks {
+                                    this.ask_recovery(cx)
+                                } else {
+                                    this.start(Operation::RunFix(commands.clone()), cx)
+                                }
+                            })
+                        }),
+                    };
+                    self.in_view(format!("run-command-{index}"), run, cx)
                         .probe(format!("run-command-{index}"))
                         .role("button")
                         .text(label)
-                });
+                })
+                .filter(|_| !asking);
+            let question = (asking && runnable).then(|| {
+                let (saved, not_yet) = (w.issue.recovery_saved, w.issue.recovery_not_yet);
+                let commands = item.commands.clone();
+                let (view, decline) = (cx.entity(), cx.entity());
+                let yes = FocusingButton {
+                    id: ElementId::from(("recovery-saved", index)),
+                    button: Button::new(("recovery-saved", index))
+                        .label(saved)
+                        .small()
+                        .debug_selector(move || format!("recovery-saved-{index}")),
+                    focus_now: false,
+                    focus_on_click: false,
+                    on_click: Box::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| {
+                            this.answer_recovery(Some(commands.clone()), cx)
+                        })
+                    }),
+                };
+                // The safe answer takes the focus, so a stray Enter does not start the run.
+                let no = FocusingButton {
+                    id: ElementId::from(("recovery-not-yet", index)),
+                    button: Button::new(("recovery-not-yet", index))
+                        .label(not_yet)
+                        .small()
+                        .debug_selector(move || format!("recovery-not-yet-{index}")),
+                    focus_now: focus_question,
+                    focus_on_click: false,
+                    on_click: Box::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        decline.update(cx, |this, cx| this.answer_recovery(None, cx))
+                    }),
+                };
+                let question = w.issue.recovery_question;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("recovery-question-{index}"))
+                            .text_size(px(13.))
+                            .text_color(rgb(pal().ink))
+                            .child(question)
+                            .probe(format!("recovery-question-{index}"))
+                            .text(question),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                self.in_view(format!("recovery-saved-{index}"), yes, cx)
+                                    .probe(format!("recovery-saved-{index}"))
+                                    .role("button")
+                                    .text(saved),
+                            )
+                            .child(
+                                self.in_view(format!("recovery-not-yet-{index}"), no, cx)
+                                    .probe(format!("recovery-not-yet-{index}"))
+                                    .role("button")
+                                    .text(not_yet),
+                            ),
+                    )
+            });
             let button = Button::new(("copy-command", index))
                 .label(caption)
                 .small()
@@ -1531,6 +1652,7 @@ impl AppView {
                         )
                         .children(run_button),
                 )
+                .children(question)
         });
         card = card
             .when_some(item.fix.clone(), |card, fix| {

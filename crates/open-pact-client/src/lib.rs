@@ -127,8 +127,8 @@ use check::{check, check_dry_run, check_json};
 pub use checks::read_process_audit;
 pub use checks::{
     Cause, EventLog, Fix, FixCommand, FixRun, LogFile, LogFiles, NEEDS_ADMIN_ASK_IT_STEPS,
-    NEEDS_ADMIN_STEPS, Pane, PowerSource, Step, Tool, commands_text, fix_for_rule,
-    fix_hint_for_rule_requiring, log_guard, read_now,
+    NEEDS_ADMIN_STEPS, Pane, PowerSource, StartupPin, Step, Tool, commands_text, fix_for_rule,
+    fix_hint_for_rule_requiring, log_guard, read_now, startup_pin_guard,
 };
 pub use command::{
     Command, Invocation, LogCommand, ManifestCommand, Toggle, prints_json, recovers_vpn_first,

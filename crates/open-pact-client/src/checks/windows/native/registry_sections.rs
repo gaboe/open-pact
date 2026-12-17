@@ -16,6 +16,16 @@ const SYSTEM_POLICY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies
 const DESKTOP_POLICY: &str = r"Software\Policies\Microsoft\Windows\Control Panel\Desktop";
 const SCRIPT_BLOCK_LOGGING: &str =
     r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
+const FVE_POLICY: &str = r"SOFTWARE\Policies\Microsoft\FVE";
+/// The values of the policy "Require additional authentication at startup", in the order of the
+/// `fve_startup` read.
+const FVE_STARTUP_VALUES: [&str; 5] = [
+    "UseAdvancedStartup",
+    "UseTPM",
+    "UseTPMPIN",
+    "UseTPMKey",
+    "UseTPMKeyPIN",
+];
 
 /// `secure_boot`, `lock_policy`, `screen_savers` and `autologin`.
 pub(super) fn desktop(ctx: &Ctx) -> Output {
@@ -157,6 +167,18 @@ fn os_record() -> Result<String, ReadError> {
         &value("EditionID")?,
         &value("InstallationType")?,
     ))
+}
+
+/// `fve_startup`: the five values of the policy "Require additional authentication at startup", joined by
+/// `|`. A missing key or value is an empty field, and a key that cannot be read is `!`.
+pub(super) fn fve_startup(_ctx: &Ctx) -> Output {
+    let mut out = Output::default();
+    let fields: Vec<String> = FVE_STARTUP_VALUES
+        .iter()
+        .map(|name| registry::policy_value(&Root::Machine, FVE_POLICY, name))
+        .collect();
+    out.emit("fve_startup", fields.join("|"));
+    out
 }
 
 /// `powershell_logging`: `machine|user;user`.

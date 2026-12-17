@@ -455,8 +455,9 @@ fn fix_outcome(ran: runner::fix_run::Ran, restart: bool) -> Result<Option<Notice
         Ran::Cancelled => Err(Notice::NotChanged),
         Ran::NotStarted(why) => Err(Notice::Text(why)),
         // A machine policy takes its value at the next start of Windows, so the note says so.
-        // The script found every setting already as strict as the rule: nothing was written, so
-        // no restart is due and the check below shows the value as it is.
+        // The script kept every setting that was already there (a value as strict as the rule, or a
+        // startup policy switch that exists): nothing was written, so no restart is due. The check
+        // below shows the value as it is, and it decides whether that is enough.
         Ran::NothingWritten => Ok(Some(Notice::FixNotNeeded)),
         Ran::Done if restart => Ok(Some(Notice::FixRestart)),
         Ran::Done => Ok(None),
@@ -466,6 +467,23 @@ fn fix_outcome(ran: runner::fix_run::Ran, restart: bool) -> Result<Option<Notice
         Ran::CouldNotRead => Ok(Some(Notice::FixCouldNotRead)),
         Ran::Unknown => Ok(Some(Notice::FixUnknown)),
     }
+}
+
+/// The note beside the check of a run that opened the next page: the owner sets the PIN there. A page
+/// that could not open says why. `opened` is `None` when no page was due.
+fn with_page_opened(note: Option<Notice>, opened: Option<Result<(), String>>) -> Option<Notice> {
+    let next = match opened {
+        None => return note,
+        Some(Ok(())) => Notice::ContinueInBitLocker,
+        Some(Err(error)) => Notice::Both(
+            Box::new(Notice::ContinueInBitLocker),
+            Box::new(Notice::Text(error)),
+        ),
+    };
+    Some(match note {
+        None => next,
+        Some(note) => Notice::Both(Box::new(note), Box::new(next)),
+    })
 }
 
 /// The line under the Check now button that the answer of an operation gives, or `None` for an
@@ -1073,6 +1091,9 @@ enum Notice {
     ResultUnknown,
     /// The command of a card ended with this exit code. The check runs after it.
     FixFailed(i32),
+    /// The command of a card made Windows offer a startup PIN. The owner sets the PIN in BitLocker
+    /// Drive Encryption, which the app opens when it can. The check runs after it.
+    ContinueInBitLocker,
     /// The command of a card gave no end that the app can read. The check runs after it.
     FixUnknown,
     /// The command of a card set a machine policy that Windows reads after a restart.
@@ -1096,7 +1117,7 @@ impl Notice {
     /// notice that follows it.
     fn is_note(&self) -> bool {
         match self {
-            Notice::FixRestart | Notice::FixNotNeeded => true,
+            Notice::FixRestart | Notice::FixNotNeeded | Notice::ContinueInBitLocker => true,
             Notice::Both(first, _) => first.is_note(),
             _ => false,
         }
@@ -1113,6 +1134,7 @@ impl Notice {
             Notice::FixFailed(code) => (w.issue.run_failed)(*code),
             Notice::FixUnknown => w.issue.run_unknown.to_owned(),
             Notice::FixRestart => w.issue.run_restart.to_owned(),
+            Notice::ContinueInBitLocker => w.issue.continue_in_bitlocker.to_owned(),
             Notice::FixNotNeeded => w.issue.run_not_needed.to_owned(),
             Notice::FixCouldNotRead => w.issue.run_could_not_read.to_owned(),
             Notice::Both(first, second) => format!("{} {}", first.text(w), second.text(w)),
@@ -1188,6 +1210,13 @@ struct AppView {
     check_line: Option<CheckLine>,
     /// The status Check now button takes the focus at its next draw: a check just ended.
     refocus_check: bool,
+    /// The card of a command that needs the recovery key asks whether the key is saved, in place
+    /// of its run button. A new check or run, and the answer "Not yet", close the question.
+    recovery_asked: bool,
+    /// The "Not yet" button takes the focus at its next draw: the question just opened.
+    focus_question: bool,
+    /// The run button of that card takes the focus at its next draw: the question was declined.
+    refocus_run: bool,
     /// The scroll state of the page, and the place of the status Check now button and its line
     /// in it. When a check ends the page scrolls there, so the result is in view.
     page_scroll: ScrollHandle,
@@ -1399,6 +1428,9 @@ impl AppView {
             running_check: false,
             check_line: None,
             refocus_check: false,
+            recovery_asked: false,
+            focus_question: false,
+            refocus_run: false,
             page_scroll: page_scroll.clone(),
             check_anchor: ScrollAnchor::for_handle(page_scroll),
             policy_length: None,
@@ -1876,16 +1908,30 @@ impl AppView {
                         Some(Notice::FixNotNeeded)
                     } else {
                         let restart = commands.iter().any(|command| command.needs_restart());
+                        let page = commands
+                            .iter()
+                            .find_map(open_pact_client::FixCommand::continues_in);
                         // One administrator prompt covers the whole card. Cancelled or not started,
                         // the system is as it was, so no check runs.
                         let ran = engine::blocking(move || {
                             Ok(runner::fix_run::run_fix(&runner, &commands))
                         })
                         .await?;
-                        match fix_outcome(ran, restart) {
+                        // The page opens only after a run that wrote: not after a policy that
+                        // somebody set, a read that failed, or a step that failed.
+                        let page = page.filter(|_| ran == runner::fix_run::Ran::Done);
+                        let note = match fix_outcome(ran, restart) {
                             Ok(note) => note,
                             Err(notice) => return Ok(Outcome::Refused(notice)),
-                        }
+                        };
+                        // The page opens before the check, so the owner can start at once.
+                        let opened = match page {
+                            Some(page) => {
+                                Some(engine::blocking(move || Ok(runner::open_pane(page))).await?)
+                            }
+                            None => None,
+                        };
+                        with_page_opened(note, opened)
                     };
                     // The window reads this flag and shows the check as running.
                     rechecking.store(true, Ordering::Release);
@@ -2188,6 +2234,38 @@ impl AppView {
         self.start(operation, cx);
     }
 
+    /// The first click of a command that needs the recovery key: nothing runs, and the card asks
+    /// whether the key is saved. True when the question opened.
+    fn ask_recovery(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.refused_as_busy(false, false, cx) {
+            return false;
+        }
+        self.recovery_asked = true;
+        self.focus_question = true;
+        cx.notify();
+        true
+    }
+
+    /// The answer to the question of the recovery key: "Yes, it is saved" runs the commands once,
+    /// "Not yet" runs nothing and gives the focus back to the run button.
+    fn answer_recovery(
+        &mut self,
+        saved: Option<Vec<open_pact_client::FixCommand>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match saved {
+            // `start` closes the question when it starts the run. A click that it refuses as busy
+            // leaves the question open, so the owner answers it again when the app is free.
+            Some(commands) => self.start(Operation::RunFix(commands), cx),
+            None => {
+                self.recovery_asked = false;
+                self.refocus_run = true;
+                cx.notify();
+                true
+            }
+        }
+    }
+
     /// True when an operation of this window runs: the click that asked for another one starts
     /// nothing. A second click on Check now (`check`) says nothing, because the check it asks for
     /// already runs; any other click gets the busy note. The update bar goes through here too, so
@@ -2404,6 +2482,10 @@ impl AppView {
             self.check_line = None;
         }
         self.refocus_check = false;
+        // A status refresh leaves the question open; a check or a run closes it.
+        if !matches!(operation, Operation::Status) {
+            self.recovery_asked = false;
+        }
         self.operation += 1;
         let mine = self.operation;
         self.error = None;
@@ -9695,6 +9777,154 @@ mod tests {
             });
         }
 
+        /// Presses and releases a key on the focused element: Enter on a focused button clicks it.
+        fn press(cx: &mut VisualTestContext, key: &'static str) {
+            use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+            let (down, up) = (
+                Keystroke::parse(key).unwrap(),
+                Keystroke::parse(key).unwrap(),
+            );
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(down, cx);
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: up }), cx);
+            });
+        }
+
+        /// The card of the startup PIN: the first click of the run button starts nothing and opens
+        /// the question of the recovery key. "Not yet" starts nothing and gives the focus back to
+        /// the run button. Only "Yes, it is saved" starts the run, once.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn the_startup_pin_button_asks_about_the_recovery_key_before_it_runs(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_why_pin());
+            view.update(cx, |view, _| {
+                view.manifest = Some(samples::manifest_why());
+                view.last_check = Some(samples::why_pin_check());
+            });
+            // A tall window, so that the buttons of the card are inside it and take the clicks.
+            cx.simulate_resize(size(px(520.), px(2400.)));
+            draw(cx);
+            let started = |view: &AppView| view.last_started;
+            let run = cx
+                .debug_bounds("run-command-0")
+                .expect("the card has the run button");
+            assert!(cx.debug_bounds("recovery-question-0").is_none());
+            // The first click starts no operation.
+            cx.simulate_click(run.center(), Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert!(view.recovery_asked, "no question after the click itself");
+            });
+            draw(cx);
+            view.read_with(cx, |view, _| {
+                assert!(
+                    view.recovery_asked && !view.busy,
+                    "asked {} busy {} error {:?}",
+                    view.recovery_asked,
+                    view.busy,
+                    view.error
+                );
+                assert_eq!(started(view), None);
+            });
+            assert!(cx.debug_bounds("recovery-question-0").is_some());
+            assert!(cx.debug_bounds("recovery-saved-0").is_some());
+            assert!(cx.debug_bounds("recovery-not-yet-0").is_some());
+            assert!(
+                cx.debug_bounds("run-command-0").is_none(),
+                "the question stands in place of the run button"
+            );
+            // The safe answer has the focus, so a stray Enter answers "Not yet" and runs nothing.
+            draw(cx);
+            let focused = cx.update(|window, cx| window.focused(cx).is_some());
+            assert!(focused, "the question takes the focus");
+            press(cx, "enter");
+            draw(cx);
+            view.read_with(cx, |view, _| {
+                assert!(!view.recovery_asked && !view.busy);
+                assert_eq!(started(view), None);
+            });
+            assert!(cx.debug_bounds("recovery-question-0").is_none());
+            // The focus is back on the run button: Enter asks again.
+            press(cx, "enter");
+            draw(cx);
+            view.read_with(cx, |view, _| assert!(view.recovery_asked));
+            // "Yes" starts the run once, and the question is gone.
+            let saved = cx
+                .debug_bounds("recovery-saved-0")
+                .expect("the question has its yes");
+            cx.simulate_click(saved.center(), Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert!(!view.recovery_asked && view.busy);
+                assert_eq!(
+                    started(view),
+                    Some(std::mem::discriminant(
+                        &crate::Operation::RunFix(Vec::new())
+                    ))
+                );
+            });
+        }
+
+        /// A status refresh leaves the question open; a check closes it.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_status_refresh_keeps_the_recovery_question_and_a_check_closes_it(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_why_pin());
+            view.update_in(cx, |view, _, cx| {
+                view.manifest = Some(samples::manifest_why());
+                view.last_check = Some(samples::why_pin_check());
+                assert!(view.ask_recovery(cx));
+                assert!(view.start(crate::Operation::Status, cx));
+                assert!(view.recovery_asked, "a refresh is no answer");
+            });
+            view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                assert!(view.start(crate::Operation::Check, cx));
+                assert!(!view.recovery_asked, "a new check closes the question");
+            });
+        }
+
+        /// A "Yes" that the busy app refuses starts nothing and leaves the question open, so the
+        /// owner answers it again when the refresh has ended. "Not yet" closes it also while busy.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_yes_that_the_busy_app_refuses_leaves_the_recovery_question_open(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_why_pin());
+            view.update_in(cx, |view, _, cx| {
+                view.manifest = Some(samples::manifest_why());
+                view.last_check = Some(samples::why_pin_check());
+                assert!(view.ask_recovery(cx));
+                assert!(view.start(crate::Operation::Status, cx));
+                assert!(view.busy);
+                let started = view.last_started;
+                let command = open_pact_client::FixCommand::AllowStartupPin;
+                assert!(!view.answer_recovery(Some(vec![command]), cx));
+                assert!(
+                    view.recovery_asked,
+                    "a refused click must not close the question"
+                );
+                assert_eq!(
+                    view.last_started, started,
+                    "the refused click started nothing"
+                );
+                // The refresh ends: the same answer now starts the run and closes the question.
+                view.busy = false;
+                assert!(view.answer_recovery(Some(vec![command]), cx));
+                assert!(!view.recovery_asked && view.busy);
+            });
+            view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                assert!(view.ask_recovery(cx));
+                view.busy = true;
+                assert!(view.answer_recovery(None, cx));
+                assert!(!view.recovery_asked, "Not yet closes the question");
+            });
+        }
+
         /// The command has ended and its check runs: the button says Checking and takes no click,
         /// and the line of the older check is gone, as when the check starts from the button.
         #[cfg(debug_assertions)]
@@ -10678,6 +10908,62 @@ mod tests {
             fix_outcome(Ran::Unknown, false),
             Ok(Some(Notice::FixUnknown))
         ));
+    }
+
+    #[test]
+    fn a_run_that_wrote_opens_the_page_and_says_what_is_left_and_any_other_end_does_not() {
+        use crate::{fix_outcome, with_page_opened};
+        use runner::fix_run::Ran;
+        // The page opens only after a run that wrote: the check below is then the only other step.
+        assert_eq!(
+            with_page_opened(None, Some(Ok(()))),
+            Some(Notice::ContinueInBitLocker)
+        );
+        assert_eq!(with_page_opened(None, None), None);
+        assert_eq!(
+            with_page_opened(Some(Notice::FixNotNeeded), None),
+            Some(Notice::FixNotNeeded)
+        );
+        // A page that did not open says why, and the note of the run stays.
+        assert_eq!(
+            with_page_opened(None, Some(Err("no page".into()))),
+            Some(Notice::Both(
+                Box::new(Notice::ContinueInBitLocker),
+                Box::new(Notice::Text("no page".into()))
+            ))
+        );
+        assert_eq!(
+            with_page_opened(Some(Notice::FixRestart), Some(Ok(()))),
+            Some(Notice::Both(
+                Box::new(Notice::FixRestart),
+                Box::new(Notice::ContinueInBitLocker)
+            ))
+        );
+        // The ends that wrote nothing or failed give no page: the notices are their own.
+        for ran in [
+            Ran::NothingWritten,
+            Ran::CouldNotRead,
+            Ran::Failed(3),
+            Ran::Unknown,
+        ] {
+            assert!(
+                !matches!(
+                    fix_outcome(ran, false),
+                    Ok(Some(Notice::ContinueInBitLocker))
+                ),
+                "only the caller adds the page"
+            );
+        }
+        assert!(Notice::ContinueInBitLocker.is_note());
+        assert!(
+            EN.issue
+                .continue_in_bitlocker
+                .contains("If you have not set it yet")
+        );
+        assert_ne!(
+            Notice::ContinueInBitLocker.text(&EN),
+            Notice::ContinueInBitLocker.text(&CS)
+        );
     }
 
     #[test]

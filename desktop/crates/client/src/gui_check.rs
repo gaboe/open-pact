@@ -164,6 +164,8 @@ fn gui_check() {
         runner::samples::report_why_policy()
     } else if sample == "why-pslog" {
         runner::samples::report_why_pslog()
+    } else if sample == "why-pin" || sample == "why-pin_allowed" {
+        runner::samples::report_why_pin()
     } else if sample == "why-admin" {
         runner::samples::report_why_admin()
     } else if sample == "why-nobutton" {
@@ -241,6 +243,8 @@ fn gui_check() {
                         "why-policy" => runner::samples::why_policy_check(),
                         "why-restart" => runner::samples::why_restart_check(),
                         "why-pslog" => runner::samples::why_pslog_check(),
+                        "why-pin" => runner::samples::why_pin_check(),
+                        "why-pin_allowed" => runner::samples::why_pin_allowed_check(),
                         "why-admin" | "why-nobutton" => runner::samples::why_admin_check(),
                         "why-macos" => runner::samples::why_macos_check(),
                         "why-log" => runner::samples::why_log_check(),

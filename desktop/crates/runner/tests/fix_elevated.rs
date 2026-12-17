@@ -23,10 +23,11 @@ use runner::{
     Runner,
     update::{windows_powershell, windows_system_program},
 };
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::process::Command;
-use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_NONE};
+use winreg::{RegKey, RegValue};
 
 const AUDIT: &str = "{0CCE922B-69AE-11D9-BED3-505054503030}";
 
@@ -644,5 +645,231 @@ fn the_copied_log_command_never_lowers_a_larger_maximum_and_raises_a_smaller_one
         read,
         (Ok(2816_u64 << 20), Ok(512_u64 << 20)),
         "the pasted command did not raise a smaller maximum: {text}"
+    );
+}
+
+/// The key of the policy "Require additional authentication at startup", below `HKEY_LOCAL_MACHINE`.
+const FVE_KEY: &str = r"SOFTWARE\Policies\Microsoft\FVE";
+
+/// The six values that the startup PIN command writes, in the order of its steps, with their data.
+const FVE_WRITTEN: [(&str, u32); 6] = [
+    ("EnableBDEWithNoTPM", 0),
+    ("UseTPM", 2),
+    ("UseTPMPIN", 2),
+    ("UseTPMKey", 0),
+    ("UseTPMKeyPIN", 0),
+    ("UseAdvancedStartup", 1),
+];
+
+fn fve_value(name: &'static str) -> Value {
+    Value { key: FVE_KEY, name }
+}
+
+/// Whether the key of the policy is there, with any value or none.
+fn fve_key_exists() -> Result<bool, String> {
+    Ok(open(fve_value(""), KEY_READ)?.is_some())
+}
+
+/// The number of a value of the policy, or none when the value or the key is absent.
+fn fve_number(name: &'static str) -> Result<Option<u32>, String> {
+    let Some(key) = open(fve_value(name), KEY_READ)? else {
+        return Ok(None);
+    };
+    match key.get_value::<u32, _>(name) {
+        Ok(number) => Ok(Some(number)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{name} could not be read: {error}")),
+    }
+}
+
+/// Writes a value of the policy by hand, as another tool or a company policy would.
+fn fve_set(name: &'static str, data: u32) -> Result<(), String> {
+    let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey_with_flags(FVE_KEY, KEY_SET_VALUE | KEY_WOW64_64KEY)
+        .map_err(|error| format!("the key {FVE_KEY} could not be created: {error}"))?;
+    key.set_value(name, &data)
+        .map_err(|error| format!("{name} could not be written: {error}"))
+}
+
+/// Writes a value of the policy by hand with the type `REG_NONE` and no data: a value that no read
+/// of its content tells from a missing one.
+fn fve_set_none(name: &'static str) -> Result<(), String> {
+    let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey_with_flags(FVE_KEY, KEY_SET_VALUE | KEY_WOW64_64KEY)
+        .map_err(|error| format!("the key {FVE_KEY} could not be created: {error}"))?;
+    key.set_raw_value(
+        name,
+        &RegValue {
+            bytes: Cow::Borrowed(&[]),
+            vtype: REG_NONE,
+        },
+    )
+    .map_err(|error| format!("{name} could not be written: {error}"))
+}
+
+/// Removes the six values and then the key itself. The test starts only where the key is absent,
+/// so this removes exactly what the test wrote. Every step runs; the result holds one line for each
+/// that failed.
+fn clean_up_fve() -> Vec<String> {
+    let mut failed = Vec::new();
+    for (name, _) in FVE_WRITTEN {
+        if let Err(error) = delete_value(fve_value(name)) {
+            failed.push(error);
+        }
+    }
+    match RegKey::predef(HKEY_LOCAL_MACHINE).delete_subkey_with_flags(FVE_KEY, KEY_WOW64_64KEY) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => failed.push(format!("the key {FVE_KEY} could not be removed: {error}")),
+    }
+    failed
+}
+
+#[test]
+#[ignore = "changes the machine policy: run only in a clean Windows VM with no FVE policy key"]
+fn the_startup_pin_command_writes_its_six_values_only_where_no_policy_is_set() {
+    // A clean VM only. The test stops before its first write when the key is already there.
+    assert_eq!(
+        fve_key_exists(),
+        Ok(false),
+        "the FVE policy key is already there, or cannot be read: nothing was changed"
+    );
+    // Every step below runs, even when an earlier one failed.
+    let ran_clean = run_fix(&Runner::default(), &[FixCommand::AllowStartupPin]);
+    let written: Vec<Result<Option<u32>, String>> = FVE_WRITTEN
+        .iter()
+        .map(|&(name, _)| fve_number(name))
+        .collect();
+    // A policy that somebody set, also one that forbids the PIN, is never overwritten.
+    let by_hand = (fve_set("UseAdvancedStartup", 0), fve_set("UseTPMPIN", 0));
+    let ran_policy = run_fix(&Runner::default(), &[FixCommand::AllowStartupPin]);
+    let after_policy = (
+        fve_number("UseAdvancedStartup"),
+        fve_number("UseTPMPIN"),
+        fve_number("UseTPM"),
+    );
+    let failed = clean_up_fve();
+    let key_after_cleanup = fve_key_exists();
+    assert!(failed.is_empty(), "{}", failed.join("; "));
+    assert_eq!(
+        key_after_cleanup,
+        Ok(false),
+        "the FVE key is still there after the cleanup"
+    );
+    assert_eq!(ran_clean, Ran::Done);
+    let expected: Vec<Result<Option<u32>, String>> = FVE_WRITTEN
+        .iter()
+        .map(|(_, data)| Ok(Some(*data)))
+        .collect();
+    assert_eq!(written, expected, "the six values of the command");
+    assert_eq!(by_hand, (Ok(()), Ok(())), "a value was not written by hand");
+    assert_eq!(
+        ran_policy,
+        Ran::NothingWritten,
+        "a policy that is there is not overwritten"
+    );
+    assert_eq!(
+        after_policy,
+        (Ok(Some(0)), Ok(Some(0)), Ok(Some(2))),
+        "the policy of the hand stays as it was"
+    );
+}
+
+#[test]
+#[ignore = "changes the machine policy: run only in a clean Windows VM with no FVE policy key"]
+fn the_startup_pin_command_decides_by_the_name_of_the_switch_and_not_by_its_content() {
+    // A clean VM only, as above. The switch is there as `REG_NONE` with no data: a read of its
+    // content gives the same `null` as for a missing value, but the name is there, so the run
+    // writes nothing.
+    assert_eq!(
+        fve_key_exists(),
+        Ok(false),
+        "the FVE policy key is already there, or cannot be read: nothing was changed"
+    );
+    let by_hand = fve_set_none("UseAdvancedStartup");
+    let ran = run_fix(&Runner::default(), &[FixCommand::AllowStartupPin]);
+    let after = (fve_number("UseTPM"), fve_number("UseTPMPIN"));
+    let failed = clean_up_fve();
+    assert!(failed.is_empty(), "{}", failed.join("; "));
+    assert_eq!(by_hand, Ok(()), "the value was not written by hand");
+    assert_eq!(
+        ran,
+        Ran::NothingWritten,
+        "a switch that is there stops the write"
+    );
+    assert_eq!(after, (Ok(None), Ok(None)), "a value was written");
+}
+
+#[test]
+#[ignore = "changes the machine policy: run only in a clean Windows VM with no FVE policy key"]
+fn the_copied_startup_pin_command_writes_only_where_the_switch_is_absent() {
+    // A clean VM only. The copy box text of the card is pasted into an administrator PowerShell,
+    // here run through its `-Command`: no key writes the six values, and a switch that is there as
+    // `REG_DWORD` 0 or as `REG_NONE` writes nothing.
+    assert_eq!(
+        fve_key_exists(),
+        Ok(false),
+        "the FVE policy key is already there, or cannot be read: nothing was changed"
+    );
+    let copied = commands_text(&[FixCommand::AllowStartupPin]);
+    let paste = || {
+        let out = Command::new(windows_powershell())
+            .args(["-NoProfile", "-NonInteractive", "-Command", &copied])
+            .output();
+        let text = match &out {
+            Ok(out) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(error) => format!("powershell did not start: {error}"),
+        };
+        let numbers: Vec<Result<Option<u32>, String>> = FVE_WRITTEN
+            .iter()
+            .map(|&(name, _)| fve_number(name))
+            .collect();
+        (out.is_ok_and(|out| out.status.success()), text, numbers)
+    };
+    let on_clean = paste();
+    let cleaned_first = clean_up_fve();
+    let dword = fve_set("UseAdvancedStartup", 0);
+    let on_dword = paste();
+    let cleaned_second = clean_up_fve();
+    let none = fve_set_none("UseAdvancedStartup");
+    let on_none = paste();
+    let cleaned_third = clean_up_fve();
+    let key_after_cleanup = fve_key_exists();
+    let failed: Vec<String> = [cleaned_first, cleaned_second, cleaned_third].concat();
+    assert!(failed.is_empty(), "{}", failed.join("; "));
+    assert_eq!(key_after_cleanup, Ok(false), "the FVE key is still there");
+    let (ok, text, numbers) = on_clean;
+    assert!(ok, "the pasted command failed on a clean machine: {text}");
+    let expected: Vec<Result<Option<u32>, String>> = FVE_WRITTEN
+        .iter()
+        .map(|(_, data)| Ok(Some(*data)))
+        .collect();
+    assert_eq!(
+        numbers, expected,
+        "the six values of the pasted command: {text}"
+    );
+    assert_eq!(dword, Ok(()), "the switch was not written by hand");
+    let (ok, text, numbers) = on_dword;
+    assert!(ok, "the pasted command failed beside a switch of 0: {text}");
+    let mut kept = vec![Ok(None); 6];
+    kept[5] = Ok(Some(0));
+    assert_eq!(
+        numbers, kept,
+        "the pasted command wrote beside a switch of 0: {text}"
+    );
+    assert_eq!(none, Ok(()), "the switch was not written by hand");
+    let (ok, text, numbers) = on_none;
+    assert!(
+        ok,
+        "the pasted command failed beside a REG_NONE switch: {text}"
+    );
+    assert_eq!(
+        numbers[..5],
+        vec![Ok(None); 5],
+        "the pasted command wrote beside a REG_NONE switch: {text}"
     );
 }

@@ -738,12 +738,22 @@ pub struct IssueWords {
     pub run_unknown: &'static str,
     /// The note under a card after a command that sets a limit Windows reads at its start.
     pub run_restart: &'static str,
-    /// The note under a card when the limit of the command was already met at the new reading, so
-    /// nothing ran. The check runs and shows the value as it is now.
+    /// The note under a card when nothing was written: the limit of the command was already met at
+    /// the new reading (nothing ran), or the script kept a setting that was already there (exit 200).
+    /// The check runs and shows the value as it is now.
     pub run_not_needed: &'static str,
     /// The note under a card when the script could not read the current value of the command. It
     /// wrote nothing, and the check runs and shows the value as it is now.
     pub run_could_not_read: &'static str,
+    /// The question that stands in place of the run button of a command that needs the recovery
+    /// key, and its two answers. Only the first answer runs the command.
+    pub recovery_question: &'static str,
+    pub recovery_saved: &'static str,
+    pub recovery_not_yet: &'static str,
+    /// The note under a card after a run that wrote and made Windows offer a startup PIN. It tells the
+    /// owner to open BitLocker Drive Encryption and set the PIN there, which holds also when that page
+    /// did not open. The check runs after it.
+    pub continue_in_bitlocker: &'static str,
     /// The button that opens the page of the system settings that the steps name.
     pub open_settings: &'static str,
     /// The two column labels of an item card, and the time of the check under its value.
@@ -1358,6 +1368,10 @@ pub(crate) mod wording_checks {
             EN.issue.fix_label,
             EN.issue.copy_command,
             EN.issue.run_command,
+            EN.issue.recovery_question,
+            EN.issue.recovery_saved,
+            EN.issue.recovery_not_yet,
+            EN.issue.continue_in_bitlocker,
             EN.issue.open_settings,
             EN.issue.fixes_wait,
             EN.issue.pending_title,
@@ -1661,6 +1675,13 @@ pub(crate) mod wording_checks {
             (EN.issue.fix_label, CS.issue.fix_label),
             (EN.issue.copy_command, CS.issue.copy_command),
             (EN.issue.run_command, CS.issue.run_command),
+            (EN.issue.recovery_question, CS.issue.recovery_question),
+            (EN.issue.recovery_saved, CS.issue.recovery_saved),
+            (EN.issue.recovery_not_yet, CS.issue.recovery_not_yet),
+            (
+                EN.issue.continue_in_bitlocker,
+                CS.issue.continue_in_bitlocker,
+            ),
             (EN.issue.open_settings, CS.issue.open_settings),
             (EN.issue.now_label, CS.issue.now_label),
             (EN.issue.required_label, CS.issue.required_label),
@@ -3663,6 +3684,13 @@ mod cause_words_tests {
             (EN.issue.fix_label, CS.issue.fix_label),
             (EN.issue.copy_command, CS.issue.copy_command),
             (EN.issue.run_command, CS.issue.run_command),
+            (EN.issue.recovery_question, CS.issue.recovery_question),
+            (EN.issue.recovery_saved, CS.issue.recovery_saved),
+            (EN.issue.recovery_not_yet, CS.issue.recovery_not_yet),
+            (
+                EN.issue.continue_in_bitlocker,
+                CS.issue.continue_in_bitlocker,
+            ),
             (EN.issue.open_settings, CS.issue.open_settings),
         ] {
             assert_ne!(english, czech);

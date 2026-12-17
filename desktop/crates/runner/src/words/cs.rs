@@ -867,8 +867,12 @@ pub const WORDS: Words = Words {
         run_command: "Spustit jako správce",
         run_unknown: "Nepotvrzeno: aplikace nemohla zjistit, jak příkaz skončil.",
         run_restart: "Restartujte počítač. Nová doba zamknutí platí až po restartu.",
-        run_not_needed: "Nic se nezměnilo: počítač už má tuto hodnotu nebo přísnější.",
+        run_not_needed: "Nic se nezměnilo: tento počítač už tu má vlastní nastavení a aplikace ho zachovala. Jestli stačí, ukáže kontrola.",
         run_could_not_read: "Windows neumožnil open-pact přečíst aktuální hodnotu, proto se nic nezměnilo. Spusťte příkaz níže v PowerShellu jako správce.",
+        recovery_question: "Je obnovovací klíč systémového disku uložený mimo tento počítač? Když PIN zapomenete, disk otevře jen tento klíč.",
+        recovery_saved: "Ano, je uložený",
+        recovery_not_yet: "Ještě ne",
+        continue_in_bitlocker: "Windows teď PIN při spuštění nabízejí. Pokud jste ho ještě nenastavili, otevřete Šifrování jednotky BitLocker, nastavte ho tam a potom spusťte kontrolu znovu.",
         run_failed: |code: i32| format!("Příkaz skončil s kódem {code}."),
         open_settings: "Otevřít nastavení",
         now_label: "Teď na počítači",
@@ -2376,8 +2380,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "BitLocker ještě nedokončil dešifrování systémového disku. Pracuje, nebo je jeho práce pozastavená.",
     ),
     (
-        "The system drive unlocks with the TPM chip alone, with no PIN before Windows starts.",
-        "Systémový disk se odemyká jen čipem TPM, bez PINu před spuštěním Windows.",
+        "BitLocker is on, but the TPM chip unlocks the system drive by itself. Windows starts with no PIN, so anyone who has this computer gets to the sign-in screen with the drive already unlocked.",
+        "BitLocker je zapnutý, ale systémový disk odemyká samotný čip TPM. Windows se spustí bez PINu, takže kdokoli, kdo má tento počítač, se dostane na přihlašovací obrazovku s už odemčeným diskem.",
     ),
     (
         "A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN.",
@@ -2628,8 +2632,44 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ochrana BitLockerem je pozastavená, takže Windows se na PIN při spuštění neptá. Nejdřív obnovte ochranu systémového disku, jak říká kontrola Šifrování disku. Nastavený PIN zůstane.",
     ),
     (
-        "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.",
-        "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Windows Home nemůže PIN při spuštění nastavit. Ve Windows Pro, Enterprise a Education požádejte IT, aby zapnulo zásadu „Při spuštění vyžadovat další ověření“ a přidalo ochránce PIN. Neodstraňujte ochránce jen s čipem TPM dřív, než PIN funguje a obnovovací klíč je uložený.",
+        "You set a PIN that BitLocker asks for each time this computer starts. It is not the Windows Hello PIN or the account password.",
+        "Nastavíte PIN, na který se BitLocker zeptá při každém spuštění počítače. Není to PIN Windows Hello ani heslo účtu.",
+    ),
+    (
+        "First save the recovery key: open BitLocker Drive Encryption, select Back up your recovery key for the system drive, and keep the key outside this computer. If you forget the PIN, only this key opens the drive.",
+        "Nejdřív uložte obnovovací klíč: otevřete Šifrování jednotky BitLocker, u systémového disku vyberte zálohování obnovovacího klíče a klíč uložte mimo tento počítač. Když PIN zapomenete, disk otevře jen tento klíč.",
+    ),
+    (
+        "Then select Run as administrator, or run the command below in PowerShell as administrator. It makes Windows offer a startup PIN and changes nothing on the drive.",
+        "Potom vyberte Spustit jako správce, nebo spusťte příkaz níže v PowerShellu jako správce. Windows pak PIN při spuštění nabídnou a na disku se nic nezmění.",
+    ),
+    (
+        "In BitLocker Drive Encryption, select Change how drive is unlocked at startup for the system drive, then Enter a PIN. Use digits only, 6 to 20 of them, or more than 6 if Windows asks for it.",
+        "V Šifrování jednotky BitLocker u systémového disku vyberte změnu způsobu odemknutí při spuštění a potom zadání PINu. Použijte jen číslice, 6 až 20, nebo víc než 6, pokud to Windows vyžadují.",
+    ),
+    (
+        "Do not continue on a tablet without a keyboard, or when your only keyboard is a Bluetooth one: you could not type the PIN. Tell IT.",
+        "Nepokračujte na tabletu bez klávesnice ani tehdy, když máte jen Bluetooth klávesnici: PIN byste neměli jak zadat. Řekněte to IT.",
+    ),
+    (
+        "Restart the computer and type the PIN. If the number keys do not work, use F1 to F9 for 1 to 9 and F10 for 0. Then run the check again.",
+        "Restartujte počítač a zadejte PIN. Když číselné klávesy nefungují, použijte F1 až F9 pro 1 až 9 a F10 pro 0. Potom spusťte kontrolu znovu.",
+    ),
+    (
+        "If BitLocker does not offer a PIN, tell IT.",
+        "Pokud BitLocker PIN nenabídne, řekněte to IT.",
+    ),
+    (
+        "Windows Home cannot set a startup PIN. Windows Pro can. Ask IT whether you need Windows Pro or an exception.",
+        "Windows Home nemůže PIN při spuštění nastavit. Windows Pro ano. Zeptejte se IT, jestli potřebujete Windows Pro, nebo výjimku.",
+    ),
+    (
+        "The system drive has no BitLocker recovery key, so a forgotten PIN would lock you out for good. Do not set a PIN yet. Ask IT to add a recovery key first.",
+        "Systémový disk nemá obnovovací klíč BitLockeru, takže zapomenutý PIN by vás natrvalo odřízl od dat. PIN zatím nenastavujte. Požádejte IT, aby nejdřív přidalo obnovovací klíč.",
+    ),
+    (
+        "A policy on this computer does not allow a startup PIN. This app does not change a policy that somebody set. Ask IT to change 'Require additional authentication at startup'.",
+        "Zásada v tomto počítači nepovoluje PIN při spuštění. Tato aplikace nemění zásadu, kterou někdo nastavil. Požádejte IT, aby změnilo zásadu „Při spuštění vyžadovat další ověření“.",
     ),
     (
         "A startup PIN is set, but a protector with the TPM chip alone still unlocks the drive. Ask IT to remove the protector with the TPM chip alone, after the PIN works and the recovery key is saved.",
