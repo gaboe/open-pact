@@ -16,10 +16,13 @@
 //! `cargo test -p runner --features client --test fix_elevated -- --ignored`.
 #![cfg(all(windows, feature = "client"))]
 
-use open_pact_client::{Cause, FixCommand, read_process_audit};
+use open_pact_client::{Cause, EventLog, FixCommand, commands_text, read_process_audit};
 use open_pact_core::ControlValue;
 use runner::fix_run::{Ran, run_fix};
-use runner::{Runner, update::windows_system_program};
+use runner::{
+    Runner,
+    update::{windows_powershell, windows_system_program},
+};
 use std::io::ErrorKind;
 use std::process::Command;
 use winreg::RegKey;
@@ -42,6 +45,29 @@ const COMMAND_LINE: Value = Value {
     key: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit",
     name: "ProcessCreationIncludeCmdLine_Enabled",
 };
+
+/// Runs a system tool. A tool that cannot start is a failed run with the reason as its text, so
+/// the caller records it like any other failure and goes on.
+fn system(program: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(windows_system_program(program))
+        .args(args)
+        .output()
+    {
+        Ok(out) => (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ),
+        Err(error) => (false, format!("{program} did not start: {error}")),
+    }
+}
+
+fn machine() -> RegKey {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+}
 
 fn open(value: Value, access: u32) -> Result<Option<RegKey>, String> {
     match RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -380,5 +406,243 @@ fn the_password_length_command_leaves_a_stricter_minimum_and_ends_with_nothing_w
         after_looser,
         Ok(10),
         "a looser minimum is raised to the rule"
+    );
+}
+
+/// The default maximum size of the Security and System logs, in bytes.
+const DEFAULT_LOG_BYTES: u64 = 20_971_520;
+
+/// The maximum size of an event log, as `wevtutil gl` prints it in English: the line `maxSize`.
+fn log_max_size(log: EventLog) -> Result<u64, String> {
+    let (ok, text) = system("wevtutil.exe", &["gl", log.name()]);
+    if !ok {
+        return Err(format!("wevtutil gl {} failed: {text}", log.name()));
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("maxSize:"))
+        .and_then(|number| number.trim().parse().ok())
+        .ok_or_else(|| format!("maxSize is not in: {text}"))
+}
+
+/// Sets the maximum size of an event log. The result is the tool's own success.
+fn set_log_max_size(log: EventLog, bytes: u64) -> bool {
+    system("wevtutil.exe", &["sl", log.name(), &format!("/ms:{bytes}")]).0
+}
+
+#[test]
+#[ignore = "changes the size of the event logs: run only in a clean Windows VM"]
+fn the_log_size_commands_set_both_maximums_with_one_elevation_and_the_cleanup_sets_the_default_again()
+ {
+    // A clean VM only. The test stops before its first write when a log does not have the default
+    // size: a policy or an earlier change would make the result mean nothing.
+    for log in [EventLog::Security, EventLog::System] {
+        let before =
+            log_max_size(log).unwrap_or_else(|error| panic!("{error}: nothing was changed"));
+        assert_eq!(
+            before,
+            DEFAULT_LOG_BYTES,
+            "the {} log is not at its default size: nothing was changed",
+            log.name()
+        );
+    }
+    // Every step below runs, even when an earlier one failed.
+    let ran = run_fix(
+        &Runner::default(),
+        &[
+            FixCommand::LogSize {
+                log: EventLog::Security,
+                mib: 512,
+            },
+            FixCommand::LogSize {
+                log: EventLog::System,
+                mib: 256,
+            },
+        ],
+    );
+    let read = (
+        log_max_size(EventLog::Security),
+        log_max_size(EventLog::System),
+    );
+    let restored = (
+        set_log_max_size(EventLog::Security, DEFAULT_LOG_BYTES),
+        set_log_max_size(EventLog::System, DEFAULT_LOG_BYTES),
+    );
+    let after = (
+        log_max_size(EventLog::Security),
+        log_max_size(EventLog::System),
+    );
+    assert_eq!(
+        restored,
+        (true, true),
+        "the cleanup could not set the default size"
+    );
+    assert_eq!(
+        after,
+        (Ok(DEFAULT_LOG_BYTES), Ok(DEFAULT_LOG_BYTES)),
+        "a log is not at the default size after the cleanup"
+    );
+    assert_eq!(ran, Ran::Done);
+    assert_eq!(read.0, Ok(512 << 20), "the Security maximum is 512 MB");
+    assert_eq!(read.1, Ok(256 << 20), "the System maximum is 256 MB");
+}
+
+#[test]
+#[ignore = "changes the size of the event logs: run only in a clean Windows VM"]
+fn the_log_size_command_never_lowers_a_larger_maximum_also_one_above_two_gigabytes() {
+    // A clean VM only, as above. The Security log gets 3072 MB and the System log 1024 MB first,
+    // like a larger size that another hand set after the card was shown. The command for the
+    // smaller sizes must change neither. 3072 MB is above 2 GB, which PowerShell reads as a
+    // negative number from the registry.
+    let (security, system) = (3072_u64 << 20, 1024_u64 << 20);
+    for log in [EventLog::Security, EventLog::System] {
+        let before =
+            log_max_size(log).unwrap_or_else(|error| panic!("{error}: nothing was changed"));
+        assert_eq!(
+            before,
+            DEFAULT_LOG_BYTES,
+            "the {} log is not at its default size: nothing was changed",
+            log.name()
+        );
+    }
+    let prepared = (
+        set_log_max_size(EventLog::Security, security),
+        set_log_max_size(EventLog::System, system),
+    );
+    let ran = (prepared == (true, true)).then(|| {
+        run_fix(
+            &Runner::default(),
+            &[
+                FixCommand::LogSize {
+                    log: EventLog::Security,
+                    mib: 2816,
+                },
+                FixCommand::LogSize {
+                    log: EventLog::System,
+                    mib: 512,
+                },
+            ],
+        )
+    });
+    let read = (
+        log_max_size(EventLog::Security),
+        log_max_size(EventLog::System),
+    );
+    let restored = (
+        set_log_max_size(EventLog::Security, DEFAULT_LOG_BYTES),
+        set_log_max_size(EventLog::System, DEFAULT_LOG_BYTES),
+    );
+    assert_eq!(
+        restored,
+        (true, true),
+        "the cleanup could not set the default size"
+    );
+    assert_eq!(
+        prepared,
+        (true, true),
+        "the setup could not set the larger sizes"
+    );
+    assert_eq!(ran, Some(Ran::Done));
+    assert_eq!(
+        read,
+        (Ok(security), Ok(system)),
+        "a larger maximum was lowered"
+    );
+}
+
+#[test]
+#[ignore = "changes the size of the event logs: run only in a clean Windows VM"]
+fn the_copied_log_command_never_lowers_a_larger_maximum_and_raises_a_smaller_one() {
+    // A clean VM only, as above. The copy box text of the card is pasted into an administrator
+    // PowerShell, here run through its `-Command`. A larger maximum that another hand set stays
+    // (also one above 2 GB), and a smaller one is raised: the same condition as the button.
+    let (security, system) = (3072_u64 << 20, 1024_u64 << 20);
+    for log in [EventLog::Security, EventLog::System] {
+        let before =
+            log_max_size(log).unwrap_or_else(|error| panic!("{error}: nothing was changed"));
+        assert_eq!(
+            before,
+            DEFAULT_LOG_BYTES,
+            "the {} log is not at its default size: nothing was changed",
+            log.name()
+        );
+    }
+    let copied = commands_text(&[
+        FixCommand::LogSize {
+            log: EventLog::Security,
+            mib: 2816,
+        },
+        FixCommand::LogSize {
+            log: EventLog::System,
+            mib: 512,
+        },
+    ]);
+    let paste = || {
+        let (ok, text) = {
+            let out = Command::new(windows_powershell())
+                .args(["-NoProfile", "-NonInteractive", "-Command", &copied])
+                .output();
+            match out {
+                Ok(out) => (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                ),
+                Err(error) => (false, format!("powershell did not start: {error}")),
+            }
+        };
+        (
+            ok,
+            text,
+            (
+                log_max_size(EventLog::Security),
+                log_max_size(EventLog::System),
+            ),
+        )
+    };
+    let larger = (
+        set_log_max_size(EventLog::Security, security),
+        set_log_max_size(EventLog::System, system),
+    );
+    let on_larger = (larger == (true, true)).then(&paste);
+    let smaller = (
+        set_log_max_size(EventLog::Security, DEFAULT_LOG_BYTES),
+        set_log_max_size(EventLog::System, DEFAULT_LOG_BYTES),
+    );
+    let on_smaller = (smaller == (true, true)).then(&paste);
+    let restored = (
+        set_log_max_size(EventLog::Security, DEFAULT_LOG_BYTES),
+        set_log_max_size(EventLog::System, DEFAULT_LOG_BYTES),
+    );
+    assert_eq!(
+        restored,
+        (true, true),
+        "the cleanup could not set the default size"
+    );
+    assert_eq!(
+        larger,
+        (true, true),
+        "the setup could not set the larger sizes"
+    );
+    assert_eq!(
+        smaller,
+        (true, true),
+        "the setup could not set the default sizes"
+    );
+    let (ok, text, read) = on_larger.unwrap();
+    assert!(ok, "the pasted command failed on the larger sizes: {text}");
+    assert_eq!(
+        read,
+        (Ok(security), Ok(system)),
+        "the pasted command lowered a larger maximum: {text}"
+    );
+    let (ok, text, read) = on_smaller.unwrap();
+    assert!(ok, "the pasted command failed on the default sizes: {text}");
+    assert_eq!(
+        read,
+        (Ok(2816_u64 << 20), Ok(512_u64 << 20)),
+        "the pasted command did not raise a smaller maximum: {text}"
     );
 }

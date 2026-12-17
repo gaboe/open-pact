@@ -6,6 +6,7 @@ use std::sync::{Mutex, PoisonError};
 #[cfg(test)]
 use super::buckets;
 use super::buckets::Lock;
+use super::cause::{LogFile, LogFiles};
 use super::{Cause, Reading, cause};
 use open_pact_core::ControlValue;
 use time::Date;
@@ -572,6 +573,7 @@ pub fn log_oldest_record_days() -> Reading {
         let causes = log_days_cause(
             value("log_retention").unwrap_or_default(),
             value("log_oldest_epochs").unwrap_or_default(),
+            value("log_files").unwrap_or_default(),
         );
         with(reading.value, causes)
     } else {
@@ -591,9 +593,40 @@ fn oldest_epoch(epochs: &str) -> Option<i64> {
     )
 }
 
-/// The days that each log keeps, from `log_retention`: `<Security>|<System>`, and the time of the
-/// oldest record of the shorter log, from `log_oldest_epochs`.
-fn log_days_cause(retention: &str, epochs: &str) -> Vec<Cause> {
+/// The files of both logs, from `log_files`:
+/// `<span>,<used>,<max>,<policy>,<retain>|<span>,<used>,<max>,<policy>,<retain>`. `policy` is the maximum
+/// that a policy sets, 0 for none. `None` for `unknown`, a missing line, a field that is not a number,
+/// and a `retain` that is not 0 or 1.
+fn log_files_cause(text: &str) -> Option<LogFiles> {
+    let one = |part: &str| -> Option<LogFile> {
+        let mut fields = part.split(',');
+        let file = LogFile {
+            span_secs: fields.next()?.parse().ok()?,
+            used: fields.next()?.parse().ok()?,
+            max: fields.next()?.parse().ok()?,
+            policy: match fields.next()?.parse::<u64>().ok()? {
+                0 => None,
+                bytes => Some(bytes),
+            },
+            retain: match fields.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+        };
+        fields.next().is_none().then_some(file)
+    };
+    let (security, system) = text.split_once('|')?;
+    Some(LogFiles {
+        security: one(security)?,
+        system: one(system)?,
+    })
+}
+
+/// The days that each log keeps, from `log_retention`: `<Security>|<System>`, the time of the
+/// oldest record of the shorter log, from `log_oldest_epochs`, and the files of both logs, from
+/// `log_files`.
+fn log_days_cause(retention: &str, epochs: &str, files: &str) -> Vec<Cause> {
     let Some((security, system)) = retention.split_once('|') else {
         return Vec::new();
     };
@@ -602,6 +635,7 @@ fn log_days_cause(retention: &str, epochs: &str) -> Vec<Cause> {
             security,
             system,
             oldest: oldest_epoch(epochs),
+            files: log_files_cause(files),
         }],
         _ => Vec::new(),
     }
@@ -630,6 +664,7 @@ pub fn log_oldest_record_days_v3(declared: bool) -> Reading {
         ControlValue::Integer(_) => log_days_cause(
             value("log_retention").unwrap_or_default(),
             value("log_oldest_epochs").unwrap_or_default(),
+            value("log_files").unwrap_or_default(),
         ),
         _ => Vec::new(),
     };
@@ -1524,6 +1559,7 @@ mod tests {
             "log_retention",
             "log_cleared",
             "log_oldest_epochs",
+            "log_files",
             "os_install_epoch",
             "log_clear_events",
             "process_audit",
@@ -1550,6 +1586,23 @@ mod tests {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         // 2000-01-01T00:00:00Z.
         assert!(epoch > 946_684_800 && epoch <= now, "{epoch}");
+    }
+
+    /// An administrator read gives the file facts of both logs. They are the ones that the card turns
+    /// into a size: the file holds something, and the maximum is at least the 1 MB that Windows allows.
+    #[test]
+    #[cfg(windows)]
+    fn native_batch_reads_the_files_of_both_logs_as_an_administrator() {
+        let line = value("log_files").unwrap_or_default();
+        if value("admin") != Some("1") {
+            assert_eq!(line, "unknown");
+            return;
+        }
+        let files = log_files_cause(line).unwrap_or_else(|| panic!("log_files is {line:?}"));
+        eprintln!("log_files = {line}");
+        for file in [files.security, files.system] {
+            assert!(file.used > 0 && file.max >= 1 << 20, "{file:?}");
+        }
     }
 
     #[test]
@@ -3439,9 +3492,64 @@ mod why_tests {
             vec![Cause::LogDays {
                 security: 31,
                 system: 12,
-                oldest: Some(1000)
+                oldest: Some(1000),
+                files: None
             }]
         );
+        // With the files of both logs, the cause holds them.
+        let with_files = format!(
+            "{batch}log_files\t86400,20971520,20971520,0,0|172800,1000,67108864,3221225472,1\n"
+        );
+        assert_eq!(
+            causes(log_oldest_record_days, &with_files),
+            vec![Cause::LogDays {
+                security: 31,
+                system: 12,
+                oldest: Some(1000),
+                files: Some(LogFiles {
+                    security: LogFile {
+                        span_secs: 86_400,
+                        used: 20_971_520,
+                        max: 20_971_520,
+                        policy: None,
+                        retain: false
+                    },
+                    system: LogFile {
+                        span_secs: 172_800,
+                        used: 1000,
+                        max: 67_108_864,
+                        policy: Some(3_221_225_472),
+                        retain: true
+                    }
+                })
+            }]
+        );
+        // A line that is unknown, broken or incomplete gives no files, and the cause stays.
+        for line in [
+            "unknown",
+            "",
+            "1,2,3,0,0",
+            "1,2,3,0,0|4,5,6,0",
+            "1,2,3,0,0|4,5,6,0,2",
+            "1,2,3,0,0|4,5,6,0,1,7",
+            "1,2,x,0,0|4,5,6,0,1",
+            "-1,2,3,0,0|4,5,6,0,1",
+            "1,2,3,x,0|4,5,6,0,1",
+            "1,2,3,0,0|4,5,6,-1,1",
+            "1,2,3,1,0|4,5,6",
+        ] {
+            let broken = format!("{batch}log_files\t{line}\n");
+            assert_eq!(
+                causes(log_oldest_record_days, &broken),
+                vec![Cause::LogDays {
+                    security: 31,
+                    system: 12,
+                    oldest: Some(1000),
+                    files: None
+                }],
+                "{line}"
+            );
+        }
         // The rule that counts the clear names it too.
         let v3 = with_values(batch, || log_oldest_record_days_v3(true));
         assert_eq!(
@@ -3450,7 +3558,8 @@ mod why_tests {
                 Cause::LogDays {
                     security: 31,
                     system: 12,
-                    oldest: Some(1000)
+                    oldest: Some(1000),
+                    files: None
                 },
                 Cause::LogCleared {
                     at: "2026-10-20".into()

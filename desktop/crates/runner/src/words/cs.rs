@@ -2300,6 +2300,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "Protokol Security uchovává historii {} d a protokol System {} d. Počítá se kratší.",
     ),
     (
+        "The Security log is limited to {} MB and keeps {} d of history. The System log is limited to {} MB and keeps {} d. The shorter one counts.",
+        "Protokol Security má nejvýše {} MB a uchovává historii {} d. Protokol System má nejvýše {} MB a uchovává {} d. Počítá se kratší.",
+    ),
+    (
         "A log was cleared on {}.",
         "Protokol událostí byl vymazán {}.",
     ),
@@ -2466,6 +2470,82 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Raise the maximum size of the Security and System event logs: open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size and enter a larger number. Do not lower a size that is already larger. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
         "Zvyšte nejvyšší velikost protokolů událostí Security a System: otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu a zadejte větší číslo. Velikost, která je už větší, nesnižujte. Historie, která zmizela, se nevrátí. Když se už nic nepřepíše, kontrola projde {}.",
+    ),
+    (
+        "At this size the logs do not hold {} days of history.",
+        "Při této velikosti se do protokolů nevejde {} dní historie.",
+    ),
+    (
+        "When the {} log is full, Windows overwrites its oldest events.",
+        "Když je protokol {} plný, Windows přepisuje jeho nejstarší události.",
+    ),
+    (
+        "The {} log keeps its old events, so when it is full Windows refuses new events unless archiving is set.",
+        "Protokol {} uchovává staré události, takže když je plný, Windows odmítne nové události, pokud není zapnuté archivování.",
+    ),
+    (
+        "Paste the command below into PowerShell run as an administrator.",
+        "Vložte příkaz níže do PowerShellu spuštěného jako správce.",
+    ),
+    (
+        "It sets the maximum size to {} and deletes nothing.",
+        "Nastaví nejvyšší velikost na {} a nic nesmaže.",
+    ),
+    (
+        "The two logs can then take up to {} MB of disk.",
+        "Oba protokoly pak mohou zabrat až {} MB disku.",
+    ),
+    (
+        "History that is gone does not come back, so this control still fails right after the change.",
+        "Historie, která zmizela, se nevrátí, takže kontrola hned po změně ještě neprojde.",
+    ),
+    (
+        "If you make the change today, the control can pass on {} at the earliest.",
+        "Pokud změnu uděláte dnes, kontrola může projít nejdříve {}.",
+    ),
+    (
+        "A policy sets the maximum size of the {} log to {} MB, so a change on this computer has no effect.",
+        "Maximální velikost protokolu {} určuje zásada na {} MB, takže změna v tomto počítači nemá účinek.",
+    ),
+    (
+        "Ask the person who manages the policy to set at least {} MB.",
+        "Požádejte toho, kdo zásadu spravuje, aby nastavil aspoň {} MB.",
+    ),
+    (
+        "After that the history grows by one day each day.",
+        "Potom historie každý den o den naroste.",
+    ),
+    (
+        "The company policy sets the maximum size of the {} log to {} MB, and it applies after the Event Log service restarts or the computer restarts.",
+        "Maximální velikost protokolu {} určuje podniková zásada na {} MB a uplatní se po restartu služby Protokol událostí Windows nebo po restartu počítače.",
+    ),
+    (
+        "The company policy sets the maximum size of the {} log to {} MB, and it applies after the Event Log service restarts or the computer restarts. The log grows too fast for {} days of history, and no size that this app can ask for holds them. Tell IT.",
+        "Maximální velikost protokolu {} určuje podniková zásada na {} MB a uplatní se po restartu služby Protokol událostí Windows nebo po restartu počítače. Protokol se plní tak rychle, že žádná velikost, kterou může tato aplikace požádat, nestačí na {} dní historie. Řekněte IT.",
+    ),
+    (
+        "Until then the log is limited to {} MB.",
+        "Do té doby je protokol omezen na {} MB.",
+    ),
+    (
+        "Restart the computer. After that, the size of the policy holds {} days of history.",
+        "Restartujte počítač. Potom velikost ze zásady postačí na {} dní historie.",
+    ),
+    (
+        "Until the restart the log holds {} days of history, but the size of the policy does not.",
+        "Do restartu se do protokolu vejde {} dní historie, ale velikost ze zásady na to nestačí.",
+    ),
+    (
+        "The app cannot tell yet how fast the event logs fill, because the records of a log cover less than an hour or their times do not follow each other. Check again later.",
+        "Aplikace zatím nepozná, jak rychle se protokoly událostí plní, protože záznamy některého protokolu zabírají méně než hodinu nebo na sebe jejich časy nenavazují. Zkontrolujte to znovu později.",
+    ),
+    (
+        "The logs are large enough for {} days of history. Now only time helps: the history grows by one day each day. Do not clear the logs. The control can pass on {} at the earliest. You do not need to do anything else.",
+        "Protokoly jsou dost velké na {} dní historie. Teď už pomůže jen čas: historie každý den o den naroste. Protokoly nemažte. Kontrola může projít nejdříve {}. Nic dalšího dělat nemusíte.",
+    ),
+    (
+        "This computer writes so many events that even {} MB, the largest size that this app sets, does not hold {} days of history. Tell IT.",
+        "Tento počítač zapisuje tolik událostí, že ani {} MB, největší velikost, kterou tato aplikace nastaví, nestačí na {} dní historie. Řekněte to IT.",
     ),
     (
         "A log was cleared, and nothing on this computer resets this result. Tell IT why the log was cleared.",

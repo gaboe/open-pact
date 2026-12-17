@@ -3515,6 +3515,70 @@ mod cause_words_tests {
             );
             texts.extend(fix.map(|fix| fix.steps.into_owned()));
         }
+        // The cards of a log history whose files the check read: a size to raise, logs that are
+        // large enough, a policy in force, a policy that Windows has not read yet, a log that is too
+        // busy for any size, a log that keeps its old events, and two obstacles on the two logs.
+        let file = |used_mib: u64, max_mib: u64, days: u64| open_pact_client::LogFile {
+            span_secs: days * 86_400,
+            used: used_mib << 20,
+            max: max_mib << 20,
+            policy: None,
+            retain: false,
+        };
+        let policy = |file: open_pact_client::LogFile, policy_mib: u64| open_pact_client::LogFile {
+            policy: Some(policy_mib << 20),
+            ..file
+        };
+        let retain = |file: open_pact_client::LogFile| open_pact_client::LogFile {
+            retain: true,
+            ..file
+        };
+        for (security, system) in [
+            (file(20, 20, 12), file(20, 2816, 12)),
+            (file(20, 20, 1), file(20, 20, 3)),
+            (file(20, 2816, 12), file(20, 2816, 12)),
+            (policy(file(20, 20, 12), 20), file(20, 2816, 12)),
+            (policy(file(20, 20, 12), 3072), file(20, 2816, 12)),
+            (policy(file(20, 20, 12), 1024), file(20, 2816, 12)),
+            (policy(file(20, 20, 12), 20), file(20, 20, 12)),
+            (retain(file(20, 20, 12)), file(20, 20, 3)),
+            (file(60, 20, 1), file(20, 20, 12)),
+            (policy(file(20, 2816, 1), 1024), file(20, 2816, 12)),
+            (
+                policy(
+                    open_pact_client::LogFile {
+                        span_secs: 6 * 3_600,
+                        ..file(20, 20, 1)
+                    },
+                    8192,
+                ),
+                file(20, 2816, 12),
+            ),
+            (
+                open_pact_client::LogFile {
+                    span_secs: 1_800,
+                    ..file(20, 20, 1)
+                },
+                file(20, 20, 12),
+            ),
+        ] {
+            let cause = Cause::LogDays {
+                security: 31,
+                system: 12,
+                oldest: Some(1_796_000_000),
+                files: Some(open_pact_client::LogFiles { security, system }),
+            };
+            texts.push(cause.to_string());
+            let fix = open_pact_client::fix_for_rule(
+                "builtin:log_oldest_record_days@2",
+                "log_oldest_record_days",
+                "12",
+                Os::Windows,
+                Some(&min),
+                &[cause],
+            );
+            texts.extend(fix.map(|fix| fix.steps.into_owned()));
+        }
         texts.sort();
         texts.dedup();
         texts

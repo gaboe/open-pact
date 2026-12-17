@@ -1,7 +1,8 @@
 //! The fix commands that a control card can show. A command is a value of a closed list, not a
 //! string: the card renders its text from the same steps that the app runs, so what the owner
 //! copies and what the Run button does cannot drift. No text from the UI, the manifest or the
-//! gateway reaches a run path; the parameters are numbers: the lock time of `LockPolicy` and the length of `PasswordLength`.
+//! gateway reaches a run path; the parameters are numbers and a closed list: the lock time of
+//! `LockPolicy`, the length of `PasswordLength`, and the log and size of `LogSize`.
 
 use std::borrow::Cow;
 
@@ -28,12 +29,57 @@ pub enum FixCommand {
     LockPolicy { secs: u32 },
     /// Windows: sets the minimum length of local passwords to `chars` characters.
     PasswordLength { chars: u8 },
+    /// Windows: sets the maximum size of an event log to `mib` megabytes. The size stays between
+    /// `LOG_MIB_SMALLEST` and `LOG_MIB_LARGEST`, whatever the caller gives.
+    LogSize { log: EventLog, mib: u32 },
     /// Windows: restarts into the firmware setup, where Secure Boot is turned on.
     SecureBootFirmware,
     /// macOS: turns Gatekeeper on.
     Gatekeeper,
     /// macOS: turns System Integrity Protection on, in the Terminal of Recovery.
     Sip,
+}
+
+/// The smallest and the largest size that `LogSize` sets, in megabytes. The largest keeps the size
+/// below 4 GB, which is the most that the registry value of the maximum size holds.
+pub(super) const LOG_MIB_SMALLEST: u32 = 256;
+pub(super) const LOG_MIB_LARGEST: u32 = 3840;
+
+/// The size in bytes that `LogSize` sets for `mib`: the number stays between the smallest and the
+/// largest size. The command text and the guard of the run both use it.
+fn log_bytes(mib: u32) -> u64 {
+    u64::from(mib.clamp(LOG_MIB_SMALLEST, LOG_MIB_LARGEST)) << 20
+}
+
+/// The PowerShell statement that starts a size write of LogSize. It reads the maximum in force as a
+/// number of bytes into $m, and the write runs only when $m is a number that is smaller than the new
+/// size. So a log that another hand made larger is never lowered, and a maximum that cannot be read
+/// sets nothing. Another administrator can raise the maximum between this read and the write, a few
+/// milliseconds apart; that window is accepted. The copy box and the Run button both use it.
+pub fn log_guard(log: EventLog, mib: u32) -> String {
+    format!(
+        "& {{ $m = (Get-WinEvent -ListLog {} -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt {})",
+        log.name(),
+        log_bytes(mib)
+    )
+}
+
+/// An event log whose size a command sets. The list is closed: the name of a log never comes from
+/// a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventLog {
+    Security,
+    System,
+}
+
+impl EventLog {
+    /// The name of the log as Windows writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            EventLog::Security => "Security",
+            EventLog::System => "System",
+        }
+    }
 }
 
 /// A system program by name. A run path maps each one to a full path of the system, never to
@@ -44,6 +90,8 @@ pub enum Tool {
     Auditpol,
     Netsh,
     Net,
+    /// The event log tool `wevtutil`.
+    Wevtutil,
     /// The PowerShell cmdlet `Update-MpSignature`, which has no file of its own.
     UpdateMpSignature,
     Shutdown,
@@ -59,6 +107,7 @@ impl Tool {
             Tool::Auditpol => "auditpol",
             Tool::Netsh => "netsh",
             Tool::Net => "net",
+            Tool::Wevtutil => "wevtutil",
             Tool::UpdateMpSignature => "Update-MpSignature",
             Tool::Shutdown => "shutdown",
             Tool::Spctl => "sudo spctl",
@@ -121,6 +170,10 @@ impl FixCommand {
             FixCommand::Gatekeeper,
             FixCommand::Sip,
             FixCommand::PasswordLength { chars: 10 },
+            FixCommand::LogSize {
+                log: EventLog::Security,
+                mib: 1024,
+            },
         ]
     }
 
@@ -251,6 +304,17 @@ impl FixCommand {
                 .chain([Cow::Owned(secs.to_string()), Cow::Borrowed("/f")])
                 .collect(),
             }],
+            FixCommand::LogSize { log, mib } => vec![Step {
+                tool: Tool::Wevtutil,
+                args: ["sl"]
+                    .map(Cow::Borrowed)
+                    .into_iter()
+                    .chain([
+                        Cow::Borrowed(log.name()),
+                        Cow::Owned(format!("/ms:{}", log_bytes(*mib))),
+                    ])
+                    .collect(),
+            }],
             FixCommand::SecureBootFirmware => {
                 vec![Step::new(Tool::Shutdown, &["/r", "/fw", "/t", "0"])]
             }
@@ -262,11 +326,17 @@ impl FixCommand {
     /// The text of the copy box, one line for each step. It is rendered from `steps`, so the card
     /// text and the run path cannot drift.
     pub fn text(&self) -> String {
-        self.steps()
-            .iter()
-            .map(Step::text)
-            .collect::<Vec<_>>()
-            .join("\n")
+        let lines = self.steps().iter().map(Step::text).collect::<Vec<_>>();
+        match self {
+            // The command that raises a size is a guarded PowerShell line, as the button runs it, so
+            // a copied command never lowers a maximum that is larger by now.
+            FixCommand::LogSize { log, mib } => lines
+                .iter()
+                .map(|line| format!("{} {{ {line} }} }}", log_guard(*log, *mib)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => lines.join("\n"),
+        }
     }
 
     /// Whether the app runs the command. The Windows commands that set one policy value run; the rest
@@ -277,7 +347,8 @@ impl FixCommand {
             | FixCommand::AuditProcessCreation
             | FixCommand::AuditCommandLine
             | FixCommand::LockPolicy { .. }
-            | FixCommand::PasswordLength { .. } => FixRun::Elevated,
+            | FixCommand::PasswordLength { .. }
+            | FixCommand::LogSize { .. } => FixRun::Elevated,
             FixCommand::UpdatesPolicy
             | FixCommand::Firewall
             | FixCommand::Signatures
@@ -337,6 +408,7 @@ mod tests {
             FixCommand::Gatekeeper => 9,
             FixCommand::Sip => 10,
             FixCommand::PasswordLength { .. } => 11,
+            FixCommand::LogSize { .. } => 12,
         }
     }
 
@@ -367,6 +439,7 @@ mod tests {
                 "sudo spctl --global-enable",
                 "csrutil enable",
                 "net accounts /minpwlen:10",
+                "& { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 1073741824) { wevtutil sl Security /ms:1073741824 } }",
             ]
         );
     }
@@ -385,8 +458,39 @@ mod tests {
                 FixCommand::AuditCommandLine,
                 FixCommand::LockPolicy { secs: 300 },
                 FixCommand::PasswordLength { chars: 10 },
+                FixCommand::LogSize {
+                    log: EventLog::Security,
+                    mib: 1024
+                },
             ]
         );
+    }
+
+    #[test]
+    fn the_log_size_takes_a_log_from_a_closed_list_and_a_size_that_stays_in_range() {
+        let text = |log, mib| FixCommand::LogSize { log, mib }.text();
+        // The copy box holds the guard that the button runs: a larger maximum stays.
+        assert_eq!(
+            text(EventLog::System, 256),
+            "& { $m = (Get-WinEvent -ListLog System -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 268435456) { wevtutil sl System /ms:268435456 } }"
+        );
+        assert_eq!(
+            text(EventLog::Security, 2816),
+            "& { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 2952790016) { wevtutil sl Security /ms:2952790016 } }"
+        );
+        // A number out of range is clamped, so no caller can ask for a size outside it.
+        assert_eq!(text(EventLog::System, 0), text(EventLog::System, 256));
+        assert_eq!(
+            text(EventLog::Security, u32::MAX),
+            "& { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 4026531840) { wevtutil sl Security /ms:4026531840 } }"
+        );
+        let step = &FixCommand::LogSize {
+            log: EventLog::System,
+            mib: 512,
+        }
+        .steps()[0];
+        assert_eq!(step.tool, Tool::Wevtutil);
+        assert_eq!(step.args.len(), 3);
     }
 
     #[test]

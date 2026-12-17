@@ -130,6 +130,10 @@ pub enum Cause {
         system: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oldest: Option<i64>,
+        /// The files of both logs, read by an administrator. They decide the size that the card
+        /// asks for. Missing when the check could not read them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<LogFiles>,
     },
     /// A log was cleared on this day.
     LogCleared { at: String },
@@ -279,6 +283,87 @@ pub enum Cause {
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
+}
+
+/// The file of one event log, as the check read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFile {
+    /// Seconds from the oldest record of the log to its newest record. 0 when the newest record is
+    /// not newer than the oldest one (the clock went back).
+    pub span_secs: u64,
+    /// The size of the file, in bytes.
+    pub used: u64,
+    /// The maximum size in force, in bytes.
+    pub max: u64,
+    /// The maximum that a policy sets, in bytes. A command on this computer does not change it.
+    /// Windows reads the policy when the Event Log service starts, so it can differ from `max`
+    /// until then.
+    #[serde(
+        default,
+        deserialize_with = "policy_form",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub policy: Option<u64>,
+    /// The log keeps its old events when it is full (retention) instead of overwriting them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retain: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The policy of a stored `LogFile`: a number of bytes, null, or the `false` that the first test
+/// build wrote for "no policy". A `true` of that build names no size, so it is an error, and the
+/// state reader drops that cause (see `lenient_causes`).
+fn policy_form<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<u64>, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(reader)? {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => Ok(None),
+        serde_json::Value::Number(bytes) => bytes
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("the policy size is no unsigned number")),
+        _ => Err(D::Error::custom("the policy is no size")),
+    }
+}
+
+/// Reads the causes of a stored state and drops each cause that does not parse: a cause that an
+/// older client wrote in another form must never make the whole state unreadable, because the
+/// scheduled run reads it before its check. A control whose causes all drop is left out.
+pub(crate) fn lenient_causes<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<std::collections::BTreeMap<String, Vec<Cause>>>, D::Error> {
+    let stored: Option<std::collections::BTreeMap<String, Vec<serde_json::Value>>> =
+        Option::deserialize(reader)?;
+    Ok(stored
+        .map(|controls| {
+            controls
+                .into_iter()
+                .filter_map(|(control, values)| {
+                    let causes: Vec<Cause> = values
+                        .into_iter()
+                        .filter_map(|value| serde_json::from_value(value).ok())
+                        .collect();
+                    (!causes.is_empty()).then_some((control, causes))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .filter(|controls| !controls.is_empty()))
+}
+
+impl LogFile {
+    /// The maximum size in whole megabytes, as the sentences write it.
+    pub(crate) fn max_mib(&self) -> u64 {
+        self.max / super::log_size::MIB
+    }
+}
+
+/// The files of the Security log and of the System log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFiles {
+    pub security: LogFile,
+    pub system: LogFile,
 }
 
 /// A day as the sentences of a cause write it: `2026-10-14`. The date is the same in every language.
@@ -494,7 +579,13 @@ impl fmt::Display for Cause {
             Cause::NeedsForegroundCheck => f.write_str(
                 "The scheduled check does not read the browser settings of your profile. Only a check that you start in this app names the browser.",
             ),
-            Cause::LogDays { security, system, .. } => write!(f, "The Security log keeps {security} d of history and the System log {system} d. The shorter one counts."),
+            Cause::LogDays { security, system, files: None, .. } => write!(f, "The Security log keeps {security} d of history and the System log {system} d. The shorter one counts."),
+            Cause::LogDays { security, system, files: Some(files), .. } => write!(
+                f,
+                "The Security log is limited to {} MB and keeps {security} d of history. The System log is limited to {} MB and keeps {system} d. The shorter one counts.",
+                files.security.max_mib(),
+                files.system.max_mib(),
+            ),
             Cause::LogCleared { at } => write!(f, "A log was cleared on {at}."),
             Cause::AuditProcessCreationOff => f.write_str("Auditing of successful process creation is off."),
             Cause::AuditCommandLineOff => f.write_str("Process creation events do not include the command line."),
@@ -677,6 +768,28 @@ impl Cause {
                 security: 31,
                 system: 12,
                 oldest: Some(1_796_000_000),
+                files: None,
+            },
+            Cause::LogDays {
+                security: 31,
+                system: 12,
+                oldest: Some(1_796_000_000),
+                files: Some(LogFiles {
+                    security: LogFile {
+                        span_secs: 2_678_400,
+                        used: 20_971_520,
+                        max: 67_108_864,
+                        policy: None,
+                        retain: false,
+                    },
+                    system: LogFile {
+                        span_secs: 1_036_800,
+                        used: 20_971_520,
+                        max: 20_971_520,
+                        policy: Some(3_221_225_472),
+                        retain: true,
+                    },
+                }),
             },
             Cause::LogCleared {
                 at: "2026-10-14".into(),
@@ -906,6 +1019,25 @@ pub enum Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_policy_of_a_stored_log_file_reads_a_size_null_and_the_false_of_the_first_build() {
+        let read = |policy: &str| {
+            serde_json::from_str::<LogFile>(&format!(
+                r#"{{"span_secs":86400,"used":1,"max":2,"policy":{policy}}}"#
+            ))
+        };
+        assert_eq!(read("3221225472").unwrap().policy, Some(3_221_225_472));
+        assert_eq!(read("null").unwrap().policy, None);
+        assert_eq!(read("false").unwrap().policy, None);
+        // A `true` names no size, a negative number is no size, and a text is none.
+        for policy in ["true", "-1", "\"big\"", "1.5"] {
+            assert!(read(policy).is_err(), "{policy}");
+        }
+        let none: LogFile =
+            serde_json::from_str(r#"{"span_secs":86400,"used":1,"max":2}"#).unwrap();
+        assert_eq!(none.policy, None);
+    }
 
     /// The place of each variant. A new variant does not compile until it has one here, and
     /// `every_cause_has_one_example` fails until `examples` shows it.

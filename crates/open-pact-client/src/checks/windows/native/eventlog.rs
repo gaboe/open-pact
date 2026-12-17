@@ -8,13 +8,17 @@ use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, GetLastError,
 };
 use windows_sys::Win32::System::EventLog::{
-    EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery,
-    EvtQueryChannelPath, EvtQueryForwardDirection, EvtQueryReverseDirection, EvtRender,
-    EvtRenderContextSystem, EvtRenderEventValues, EvtRenderEventXml, EvtSystemTimeCreated,
-    EvtVarTypeFileTime,
+    EVT_CHANNEL_CONFIG_PROPERTY_ID, EVT_HANDLE, EVT_VARIANT, EvtChannelLoggingConfigMaxSize,
+    EvtChannelLoggingConfigRetention, EvtClose, EvtCreateRenderContext,
+    EvtGetChannelConfigProperty, EvtGetLogInfo, EvtLogFileSize, EvtNext, EvtOpenChannelConfig,
+    EvtOpenChannelPath, EvtOpenLog, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
+    EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem, EvtRenderEventValues,
+    EvtRenderEventXml, EvtSystemTimeCreated, EvtVarTypeBoolean, EvtVarTypeFileTime,
+    EvtVarTypeUInt64,
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::super::logic::eventlog::LogFileFacts;
 use super::super::logic::{cim, eventlog};
 use super::error::ReadError;
 use super::registry::{self, Root};
@@ -244,7 +248,8 @@ pub(super) fn security_cleared(_ctx: &Ctx) -> Output {
     out
 }
 
-/// `log_retention`, `log_oldest_epochs`, `os_install_epoch`, `log_cleared` and `log_clear_events`.
+/// `log_retention`, `log_oldest_epochs`, `log_files`, `os_install_epoch`, `log_cleared` and
+/// `log_clear_events`.
 /// The logs may be read by an administrator only.
 pub(super) fn logs(ctx: &Ctx) -> Output {
     let mut out = Output::default();
@@ -259,6 +264,26 @@ pub(super) fn logs(ctx: &Ctx) -> Output {
     let (retention, epochs) = eventlog::retention(oldest, ctx.now);
     out.emit("log_retention", retention);
     out.emit("log_oldest_epochs", epochs);
+    // The files are read only when the oldest records were: the card needs both.
+    let files = oldest.and_then(|_| match log_file_facts() {
+        Ok(files) => Some(files),
+        Err(error) => {
+            out.note("log files", &error);
+            None
+        }
+    });
+    // The newest records give the span of each log, so a pause in the writing is not counted.
+    let newest = files.and_then(|_| match newest_records() {
+        Ok(newest) => Some(newest),
+        Err(error) => {
+            out.note("newest records", &error);
+            None
+        }
+    });
+    out.emit(
+        "log_files",
+        eventlog::log_files(oldest, newest, files, ctx.now),
+    );
     out.emit("os_install_epoch", install_epoch());
     let security_clear = ctx
         .admin
@@ -294,11 +319,111 @@ pub(super) fn logs(ctx: &Ctx) -> Output {
     out
 }
 
+/// The variant of one property of an open log or channel configuration, with the type that the call
+/// wrote. `get` fills the buffer that it gets, as `EvtGetLogInfo` and `EvtGetChannelConfigProperty` do.
+fn variant(
+    call: &'static str,
+    get: impl FnOnce(*mut EVT_VARIANT, u32, *mut u32) -> i32,
+) -> Result<EVT_VARIANT, ReadError> {
+    // SAFETY: EVT_VARIANT is a plain struct of integers and a union of them, for which all zero
+    // bytes are a valid value.
+    let mut variant: EVT_VARIANT = unsafe { std::mem::zeroed() };
+    let mut used = 0u32;
+    let size =
+        u32::try_from(size_of::<EVT_VARIANT>()).map_err(|_| ReadError::Invalid("variant size"))?;
+    if get(&mut variant, size, &mut used) == 0 {
+        return Err(ReadError::last_os(call));
+    }
+    Ok(variant)
+}
+
+/// The value of a variant that holds an unsigned 64-bit number.
+fn as_u64(variant: EVT_VARIANT) -> Result<u64, ReadError> {
+    if i64::from(variant.Type) != i64::from(EvtVarTypeUInt64) {
+        return Err(ReadError::Invalid("event log property type"));
+    }
+    // SAFETY: `Type` says that the call wrote the 64-bit unsigned field.
+    Ok(unsafe { variant.Anonymous.UInt64Val })
+}
+
+/// The value of a variant that holds a Boolean.
+fn as_bool(variant: EVT_VARIANT) -> Result<bool, ReadError> {
+    if i64::from(variant.Type) != i64::from(EvtVarTypeBoolean) {
+        return Err(ReadError::Invalid("event log property type"));
+    }
+    // SAFETY: `Type` says that the call wrote the Boolean field.
+    Ok(unsafe { variant.Anonymous.BooleanVal } != 0)
+}
+
+/// The size of the file of the log `name`, in bytes.
+fn log_file_size(name: &str) -> Result<u64, ReadError> {
+    let path = wide(name);
+    // SAFETY: `path` is NUL-terminated and lives through the call; a zero session is this machine.
+    let log = unsafe { EvtOpenLog(0, path.as_ptr(), EvtOpenChannelPath) };
+    if log == 0 {
+        return Err(ReadError::last_os("EvtOpenLog"));
+    }
+    let log = Handle(log);
+    as_u64(variant("EvtGetLogInfo", |buffer, size, used| {
+        // SAFETY: `log` is open, and `buffer` holds `size` bytes that outlive the call.
+        unsafe { EvtGetLogInfo(log.0, EvtLogFileSize, size, buffer, used) }
+    })?)
+}
+
+/// One property of the channel configuration of the log `name`.
+fn channel_property(
+    name: &str,
+    property: EVT_CHANNEL_CONFIG_PROPERTY_ID,
+) -> Result<EVT_VARIANT, ReadError> {
+    let path = wide(name);
+    // SAFETY: `path` is NUL-terminated and lives through the call; a zero session is this machine.
+    let config = unsafe { EvtOpenChannelConfig(0, path.as_ptr(), 0) };
+    if config == 0 {
+        return Err(ReadError::last_os("EvtOpenChannelConfig"));
+    }
+    let config = Handle(config);
+    variant("EvtGetChannelConfigProperty", |buffer, size, used| {
+        // SAFETY: `config` is open, and `buffer` holds `size` bytes that outlive the call.
+        unsafe { EvtGetChannelConfigProperty(config.0, property, 0, size, buffer, used) }
+    })
+}
+
+/// The file facts of one log. The maximum in force is the one that the channel configuration holds,
+/// and a machine policy that sets the maximum is read apart: Windows reads that policy only when the
+/// Event Log service starts, so until then the two differ and the policy is not yet in force.
+fn log_file(name: &str) -> Result<LogFileFacts, ReadError> {
+    let policy = eventlog::policy_max_bytes(&registry::policy_value(
+        &Root::Machine,
+        &format!(r"SOFTWARE\Policies\Microsoft\Windows\EventLog\{name}"),
+        "MaxSize",
+    ))
+    .map_err(ReadError::Invalid)?;
+    Ok(LogFileFacts {
+        used: log_file_size(name)?,
+        max: as_u64(channel_property(name, EvtChannelLoggingConfigMaxSize)?)?,
+        policy,
+        retain: as_bool(channel_property(name, EvtChannelLoggingConfigRetention)?)?,
+    })
+}
+
+/// The file facts of the Security log and of the System log.
+fn log_file_facts() -> Result<[LogFileFacts; 2], ReadError> {
+    Ok([log_file("Security")?, log_file("System")?])
+}
+
 /// The oldest record of the Security log and of the System log.
 fn oldest_records() -> Result<(Option<i64>, Option<i64>), ReadError> {
     Ok((
         first_time("Security", "*", Start::Oldest)?,
         first_time("System", "*", Start::Oldest)?,
+    ))
+}
+
+/// The newest record of the Security log and of the System log.
+fn newest_records() -> Result<(Option<i64>, Option<i64>), ReadError> {
+    Ok((
+        first_time("Security", "*", Start::Newest)?,
+        first_time("System", "*", Start::Newest)?,
     ))
 }
 

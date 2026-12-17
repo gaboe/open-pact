@@ -183,7 +183,11 @@ struct State {
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
     /// What the checks found behind the values of `last_results` that fail, for the controls that
     /// have a cause. The app shows why a value fails from it. A state of an older client has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::checks::lenient_causes"
+    )]
     last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
     /// A news the job owes besides a pass or fail change: a log event, a forced removal.
     #[serde(default)]
@@ -5096,7 +5100,7 @@ struct SystemJobSeen {
     last_check: Option<i64>,
     #[serde(default)]
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::checks::lenient_causes")]
     last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
 }
 
@@ -11046,6 +11050,40 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         assert_eq!(
             seen.last_causes.unwrap()["screen_lock"],
             vec![crate::checks::Cause::Other]
+        );
+    }
+
+    /// The state of the first test build wrote the policy of a log as `false` and held a cause that
+    /// the next build reads in another form. One such cause must not stop the scheduled run: the
+    /// reader drops it and keeps the rest of the state.
+    #[test]
+    fn a_cause_that_does_not_parse_is_dropped_and_the_rest_of_the_state_stays() {
+        let text = r#"{"last_check":1797446700,"last_results":{"log_oldest_record_days":1},"last_causes":{"log_oldest_record_days":[{"kind":"log_days","security":1,"system":31,"files":{"security":{"age_secs":86400,"used":20971520,"max":20971520,"policy":false},"system":{"age_secs":2678400,"used":20971520,"max":2952790016,"policy":false}}}]}}"#;
+        let job: State =
+            serde_json::from_str(&text.replacen('{', r#"{"vpn_up":false,"#, 1)).unwrap();
+        assert_eq!(job.last_check, Some(1_797_446_700));
+        assert_eq!(job.last_causes, None);
+        assert_eq!(job.last_results.map(|results| results.len()), Some(1));
+        let seen: SystemJobSeen = serde_json::from_str(text).unwrap();
+        assert_eq!(seen.last_check, Some(1_797_446_700));
+        let found = seen.found();
+        assert!(found.causes.is_empty());
+        assert_eq!(found.results.len(), 1);
+        // The cause that parses stays beside the one that does not, and a control keeps its other
+        // causes.
+        let mixed = r#"{"last_check":5,"last_causes":{"log_oldest_record_days":[{"kind":"log_days","security":1,"system":2,"files":{"security":{"span_secs":"x"}}},{"kind":"log_cleared","at":"2026-12-01"}],"screen_lock":[{"kind":"saver_none"}]}}"#;
+        let found = serde_json::from_str::<SystemJobSeen>(mixed)
+            .unwrap()
+            .found();
+        assert_eq!(
+            found.causes["log_oldest_record_days"],
+            vec![crate::checks::Cause::LogCleared {
+                at: "2026-12-01".to_owned()
+            }]
+        );
+        assert_eq!(
+            found.causes["screen_lock"],
+            vec![crate::checks::Cause::SaverNone]
         );
     }
 

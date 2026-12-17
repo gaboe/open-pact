@@ -5784,24 +5784,82 @@ mod tests {
         assert_eq!(
             english.why,
             vec![
-                "The Security log keeps 31 d of history and the System log 12 d. The shorter one counts."
+                "The Security log is limited to 64 MB and keeps 31 d of history. The System log is limited to 20 MB and keeps 12 d. The shorter one counts."
             ]
         );
         assert_eq!(english.pane, Some(Pane::EventViewer));
-        // A command that sets a size can lower a log that is larger already, so the card has none.
-        assert!(english.commands.is_empty());
+        // Only the System log is too small, so only it gets a command. It sets 256 MB, which the
+        // card counts with the 64 MB of the Security log.
+        assert_eq!(
+            english.commands,
+            vec![open_pact_client::FixCommand::LogSize {
+                log: open_pact_client::EventLog::System,
+                mib: 256
+            }]
+        );
         let fix = english.fix.expect("steps");
-        assert!(fix.contains("Do not lower a size"), "{fix}");
-        assert!(fix.contains(&format!("passes on {day}.")), "{fix} {day}");
+        assert!(fix.contains("do not hold 30 days"), "{fix}");
+        assert!(fix.contains("up to 320 MB of disk"), "{fix}");
+        assert!(
+            fix.contains(&format!("can pass on {day} at the earliest.")),
+            "{fix} {day}"
+        );
         let czech = why_view(&CS, &report, Some(&check));
         assert_eq!(
             czech.why,
             vec![
-                "Protokol Security uchovává historii 31 d a protokol System 12 d. Počítá se kratší."
+                "Protokol Security má nejvýše 64 MB a uchovává historii 31 d. Protokol System má nejvýše 20 MB a uchovává 12 d. Počítá se kratší."
             ]
         );
         let fix = czech.fix.expect("steps");
-        assert!(fix.contains(&format!("kontrola projde {day}.")), "{fix}");
+        assert!(fix.contains("nevejde 30 dní historie"), "{fix}");
+        assert!(fix.contains("až 320 MB disku"), "{fix}");
+        assert!(fix.contains(&format!("projít nejdříve {day}.")), "{fix}");
+        assert!(!fix.contains("{}"), "{fix}");
+        // A check without the files has no command: the card keeps the steps for the owner's hand.
+        let mut unread = samples::why_log_check();
+        if let open_pact_client::Cause::LogDays { files, .. } = &mut unread.controls[0].causes[0] {
+            *files = None;
+        }
+        let view = why_view(&EN, &report, Some(&unread));
+        assert!(view.commands.is_empty());
+        let fix = view.fix.expect("steps");
+        assert!(fix.contains("Do not lower a size"), "{fix}");
+        assert!(fix.contains(&format!("passes on {day}.")), "{fix} {day}");
+    }
+
+    #[test]
+    fn logs_that_are_large_enough_say_the_day_and_offer_no_command() {
+        let report = samples::report_why_log();
+        let check = samples::why_log_wait_check();
+        let passes = OffsetDateTime::from_unix_timestamp(1793802600 + 30 * 86_400).unwrap();
+        let local = passes.to_offset(UtcOffset::local_offset_at(passes).unwrap_or(UtcOffset::UTC));
+        let day = format!(
+            "{:04}-{:02}-{:02}",
+            local.year(),
+            u8::from(local.month()),
+            local.day()
+        );
+        let english = why_view(&EN, &report, Some(&check));
+        assert!(english.commands.is_empty());
+        assert_eq!(english.pane, None);
+        let fix = english.fix.expect("steps");
+        assert!(
+            fix.starts_with("The logs are large enough for 30 days of history."),
+            "{fix}"
+        );
+        assert!(
+            fix.contains(&format!("can pass on {day} at the earliest.")),
+            "{fix}"
+        );
+        let czech = why_view(&CS, &report, Some(&check));
+        assert!(czech.commands.is_empty());
+        let fix = czech.fix.expect("steps");
+        assert!(
+            fix.starts_with("Protokoly jsou dost velké na 30 dní historie."),
+            "{fix}"
+        );
+        assert!(fix.contains(&format!("projít nejdříve {day}.")), "{fix}");
         assert!(!fix.contains("{}"), "{fix}");
     }
 

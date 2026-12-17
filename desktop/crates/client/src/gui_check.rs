@@ -170,7 +170,7 @@ fn gui_check() {
         runner::samples::report_why_nobutton()
     } else if sample == "why-macos" {
         runner::samples::report_why_macos()
-    } else if sample == "why-log" {
+    } else if sample == "why-log" || sample == "why-log_wait" {
         runner::samples::report_why_log()
     } else if sample == "why-linux" {
         runner::samples::report_why_linux()
@@ -244,6 +244,7 @@ fn gui_check() {
                         "why-admin" | "why-nobutton" => runner::samples::why_admin_check(),
                         "why-macos" => runner::samples::why_macos_check(),
                         "why-log" => runner::samples::why_log_check(),
+                        "why-log_wait" => runner::samples::why_log_wait_check(),
                         "why-linux" => runner::samples::why_linux_check(),
                         _ => runner::samples::why_windows_check(),
                     });

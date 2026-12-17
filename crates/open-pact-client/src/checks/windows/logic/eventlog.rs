@@ -40,6 +40,77 @@ pub(crate) fn retention(oldest: Option<(Option<i64>, Option<i64>)>, now: i64) ->
     }
 }
 
+/// What the check read of the file of one log: the size of the file, the maximum size in force, the
+/// maximum that a policy sets (it is in force only after the Event Log service has started), and
+/// whether the log keeps its old events when it is full (the retention flag). The sizes are in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogFileFacts {
+    pub(crate) used: u64,
+    pub(crate) max: u64,
+    pub(crate) policy: Option<u64>,
+    pub(crate) retain: bool,
+}
+
+/// The maximum size that the machine policy `MaxSize` of a log sets, in bytes. `text` is what the
+/// registry read gave: an empty text for no policy, `!` for a key that cannot be read, else a number
+/// in kilobytes (measured: the policy is in KB, the local setting is in bytes). A text that is no
+/// number is an error, so the card does not offer a command on a guess.
+pub(crate) fn policy_max_bytes(text: &str) -> Result<Option<u64>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u64>()
+        .ok()
+        .and_then(|kilobytes| kilobytes.checked_mul(1024))
+        .map(Some)
+        .ok_or("log size policy")
+}
+
+/// `log_files`: `<span>,<used>,<max>,<policy>,<retain>` of the Security log, then of the System log,
+/// joined by `|`. `span` is the seconds from the oldest record to the newest record of the log (0
+/// when the newest is not newer than the oldest: the clock went back), `max` is the maximum in
+/// force, `policy` is the maximum that a policy sets (0 for no policy), `retain` is 1 or 0.
+/// `unknown` when a log was not read, or when a record time is no time that a record can have. A
+/// newest record in the future counts as `now`.
+pub(crate) fn log_files(
+    oldest: Option<(Option<i64>, Option<i64>)>,
+    newest: Option<(Option<i64>, Option<i64>)>,
+    files: Option<[LogFileFacts; 2]>,
+    now: i64,
+) -> String {
+    let (
+        Some((Some(security), Some(system))),
+        Some((Some(security_new), Some(system_new))),
+        Some(files),
+    ) = (oldest, newest, files)
+    else {
+        return "unknown".to_owned();
+    };
+    let span = |oldest: i64, newest: i64| {
+        ((YEAR_2000..=now).contains(&oldest) && newest >= YEAR_2000)
+            .then(|| (newest.min(now) - oldest).max(0))
+    };
+    let (Some(security), Some(system)) = (span(security, security_new), span(system, system_new))
+    else {
+        return "unknown".to_owned();
+    };
+    let [security_file, system_file] = files;
+    let one = |age: i64, file: LogFileFacts| {
+        format!(
+            "{age},{},{},{},{}",
+            file.used,
+            file.max,
+            file.policy.unwrap_or(0),
+            u8::from(file.retain)
+        )
+    };
+    format!(
+        "{}|{}",
+        one(security, security_file),
+        one(system, system_file)
+    )
+}
+
 /// `os_install_epoch`: `InstallTime` (a FILETIME) when it is a time since 2000, else `InstallDate`
 /// (Unix seconds) when that is since 2000, else `unknown`. The texts are the registry values.
 pub(crate) fn install_epoch(install_time: &str, install_date: &str) -> String {
@@ -410,6 +481,97 @@ mod tests {
             retention(None, now),
             ("unknown".to_owned(), "unknown".to_owned())
         );
+    }
+
+    fn facts(used: u64, max: u64, policy: Option<u64>, retain: bool) -> LogFileFacts {
+        LogFileFacts {
+            used,
+            max,
+            policy,
+            retain,
+        }
+    }
+
+    #[test]
+    fn the_files_of_both_logs_give_one_line_with_the_span_of_the_records_in_seconds() {
+        let now = 1_792_500_000 + 3 * 86_400 + 7;
+        let files = [
+            facts(20_971_520, 20_971_520, None, false),
+            // A policy of 3 GB that Windows has not read yet: the maximum in force is still 25 MB.
+            facts(1_118_208, 26_214_400, Some(3_221_225_472), true),
+        ];
+        assert_eq!(
+            log_files(
+                Some((Some(1_792_500_000), Some(1_792_500_000 + 86_400))),
+                Some((Some(1_792_500_000 + 7_200), Some(now - 3_600))),
+                Some(files),
+                now
+            ),
+            "7200,20971520,20971520,0,0|169207,1118208,26214400,3221225472,1"
+        );
+    }
+
+    #[test]
+    fn a_log_whose_newest_record_is_not_newer_than_its_oldest_has_a_span_of_zero() {
+        let now = 1_792_500_000 + 3 * 86_400;
+        let files = Some([facts(1, 2, None, false), facts(1, 2, None, false)]);
+        let oldest = Some((Some(1_792_500_000), Some(1_792_500_000)));
+        // The clock went back: the newest record is older than the oldest one. The span is 0, so the
+        // card has no rate, and the line is still known.
+        let back = Some((Some(1_792_500_000 - 600), Some(1_792_500_000)));
+        assert_eq!(log_files(oldest, back, files, now), "0,1,2,0,0|0,1,2,0,0");
+        // A newest record in the future ends at now.
+        let future = Some((Some(now + 99), Some(now + 99)));
+        assert_eq!(
+            log_files(oldest, future, files, now),
+            "259200,1,2,0,0|259200,1,2,0,0"
+        );
+    }
+
+    #[test]
+    fn a_log_that_was_not_read_or_has_no_time_makes_the_whole_line_unknown() {
+        let now = 1_792_500_000;
+        let files = Some([facts(1, 2, None, false), facts(1, 2, None, false)]);
+        let newest = Some((Some(1_792_400_000), Some(1_792_400_000)));
+        for (oldest, newest, files) in [
+            (None, newest, files),
+            (Some((None, Some(1_792_400_000))), newest, files),
+            (Some((Some(1_792_400_000), None)), newest, files),
+            (
+                Some((Some(1_792_400_000), Some(1_792_400_000))),
+                None,
+                files,
+            ),
+            (
+                Some((Some(1_792_400_000), Some(1_792_400_000))),
+                Some((None, Some(1_792_400_000))),
+                files,
+            ),
+            (
+                Some((Some(1_792_400_000), Some(1_792_400_000))),
+                newest,
+                None,
+            ),
+            // A time before 2000 and a time in the future are no oldest record.
+            (
+                Some((Some(946_684_799), Some(1_792_400_000))),
+                newest,
+                files,
+            ),
+            (Some((Some(1_792_400_000), Some(now + 1))), newest, files),
+        ] {
+            assert_eq!(log_files(oldest, newest, files, now), "unknown");
+        }
+    }
+
+    #[test]
+    fn the_policy_is_kilobytes_and_a_text_that_is_no_number_is_an_error() {
+        assert_eq!(policy_max_bytes(""), Ok(None));
+        assert_eq!(policy_max_bytes("20480"), Ok(Some(20_971_520)));
+        assert!(policy_max_bytes("!").is_err());
+        assert!(policy_max_bytes("lots").is_err());
+        assert!(policy_max_bytes("-1").is_err());
+        assert!(policy_max_bytes("18446744073709551615").is_err());
     }
 
     #[test]

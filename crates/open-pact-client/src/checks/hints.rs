@@ -2,8 +2,9 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, Pane, browser_name, iso_date};
-use super::fix_command::{FixCommand, commands_text};
+use super::cause::{Cause, LogFiles, Pane, browser_name, iso_date};
+use super::fix_command::{EventLog, FixCommand, LOG_MIB_LARGEST, commands_text};
+use super::log_size::{MIB, Room, room};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -293,8 +294,9 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 security,
                 system,
                 oldest,
+                files,
             },
-        ) => log_days_fix(required, *security, *system, *oldest),
+        ) => log_days_fix(required, *security, *system, *oldest, files.as_ref()),
         (_, Os::Windows, Cause::LogCleared { .. }) => fix(LOG_CLEARED_STEPS, None, None),
         (_, Os::Windows, Cause::AuditProcessCreationOff) => fix(AUDIT_STEPS, None, Some(FixCommand::AuditProcessCreation)),
         (_, Os::Windows, Cause::AuditCommandLineOff) => fix(AUDIT_STEPS, None, Some(FixCommand::AuditCommandLine)),
@@ -692,22 +694,29 @@ fn day_in(at: time::OffsetDateTime, offset: time::UtcOffset) -> Option<time::Dat
 /// passes if nothing more is overwritten. `oldest` is the time of the oldest record of the shorter
 /// log, and that record reaches the required age at `oldest` plus the required days, so the day is
 /// the day of that instant in the zone of this computer. A day that the calendar cannot hold is left out.
+/// With the files of both logs, the card also says whether each log is large enough, and offers the
+/// command that sets the size of a log that is too small. Without them it keeps the steps for the
+/// owner's own hand.
 fn log_days_fix(
     required: Option<&Accepted>,
     security: u32,
     system: u32,
     oldest: Option<i64>,
+    files: Option<&LogFiles>,
 ) -> Option<Fix> {
     let have = security.min(system);
-    let passes = match (required, oldest) {
-        (Some(Accepted::Min(limit)), Some(oldest)) => u32::try_from(limit.min)
-            .ok()
-            .filter(|needed| *needed > have)
-            .and_then(|needed| oldest.checked_add(i64::from(needed) * 86_400))
-            .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-            .and_then(local_day),
+    let days = match required {
+        Some(Accepted::Min(limit)) => u32::try_from(limit.min).ok().filter(|days| *days > have),
         _ => None,
     };
+    let passes = days
+        .zip(oldest)
+        .and_then(|(days, oldest)| oldest.checked_add(i64::from(days) * 86_400))
+        .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+        .and_then(local_day);
+    if let (Some(files), Some(days), Some(day)) = (files, days, passes) {
+        return Some(log_size_fix(files, days, &iso_date(day)));
+    }
     Some(Fix {
         steps: match passes {
             Some(day) => Cow::Owned(format!(
@@ -719,6 +728,171 @@ fn log_days_fix(
         pane: Some(Pane::EventViewer),
         commands: Vec::new(),
     })
+}
+
+/// The card of a log history that is too short when the check read the files of both logs. A log
+/// that is too busy for any size ends the card at once. Otherwise each log adds what it needs: a
+/// policy that sets its size (in force, or not yet read by Windows), or a size to raise with a
+/// command. A card with a command names the new size of each log, and one with only policies names
+/// each of them. `day` is the day when the check can pass.
+fn log_size_fix(files: &LogFiles, days: u32, day: &str) -> Fix {
+    let logs = [
+        (EventLog::Security, &files.security),
+        (EventLog::System, &files.system),
+    ];
+    let rooms = logs.map(|(log, file)| (log, file, room(file, days)));
+    if let Some((log, file, _)) = rooms.iter().find(|(_, _, room)| *room == Room::TooBusy) {
+        let steps = match file.policy {
+            // A policy that Windows has not read yet: the size to ask for is above what Windows accepts.
+            Some(policy) if policy != file.max => format!(
+                "The company policy sets the maximum size of the {} log to {} MB, and it applies after the Event Log service restarts or the computer restarts. The log grows too fast for {days} days of history, and no size that this app can ask for holds them. Tell IT.",
+                log.name(),
+                policy / MIB
+            ),
+            _ => format!(
+                "This computer writes so many events that even {LOG_MIB_LARGEST} MB, the largest size that this app sets, does not hold {days} days of history. Tell IT."
+            ),
+        };
+        return Fix {
+            steps: Cow::Owned(steps),
+            pane: Some(Pane::EventViewer),
+            commands: Vec::new(),
+        };
+    }
+    if rooms.iter().any(|(_, _, room)| *room == Room::Unknown) {
+        return Fix {
+            steps: Cow::Borrowed(
+                "The app cannot tell yet how fast the event logs fill, because the records of a log cover less than an hour or their times do not follow each other. Check again later.",
+            ),
+            pane: None,
+            commands: Vec::new(),
+        };
+    }
+    let commands: Vec<FixCommand> = rooms
+        .iter()
+        .filter_map(|(log, _, room)| match room {
+            Room::Raise { mib } => Some(FixCommand::LogSize {
+                log: *log,
+                mib: *mib,
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut sentences: Vec<String> = Vec::new();
+    if !commands.is_empty() {
+        sentences.push(format!(
+            "At this size the logs do not hold {days} days of history."
+        ));
+        for (log, file, room) in &rooms {
+            if matches!(room, Room::Raise { .. }) {
+                sentences.push(if file.retain {
+                    format!(
+                        "The {} log keeps its old events, so when it is full Windows refuses new events unless archiving is set.",
+                        log.name()
+                    )
+                } else {
+                    format!(
+                        "When the {} log is full, Windows overwrites its oldest events.",
+                        log.name()
+                    )
+                });
+            }
+        }
+    }
+    let mut waits = false;
+    for (log, file, room) in &rooms {
+        match room {
+            Room::Policy { mib } => {
+                waits = true;
+                sentences.push(format!(
+                    "A policy sets the maximum size of the {} log to {} MB, so a change on this computer has no effect.",
+                    log.name(),
+                    file.max_mib()
+                ));
+                sentences.push(format!(
+                    "Ask the person who manages the policy to set at least {mib} MB."
+                ));
+            }
+            Room::PolicyPending {
+                mib,
+                holds_now,
+                holds_after,
+            } => {
+                sentences.push(format!(
+                    "The company policy sets the maximum size of the {} log to {} MB, and it applies after the Event Log service restarts or the computer restarts.",
+                    log.name(),
+                    file.policy.unwrap_or(file.max) / MIB
+                ));
+                sentences.push(format!(
+                    "Until then the log is limited to {} MB.",
+                    file.max_mib()
+                ));
+                if *holds_after {
+                    sentences.push(format!(
+                        "Restart the computer. After that, the size of the policy holds {days} days of history."
+                    ));
+                } else {
+                    if *holds_now {
+                        sentences.push(format!(
+                            "Until the restart the log holds {days} days of history, but the size of the policy does not."
+                        ));
+                    }
+                    sentences.push(format!(
+                        "Ask the person who manages the policy to set at least {mib} MB."
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if commands.is_empty() {
+        if sentences.is_empty() {
+            return Fix {
+                steps: Cow::Owned(format!(
+                    "The logs are large enough for {days} days of history. Now only time helps: the history grows by one day each day. Do not clear the logs. The control can pass on {day} at the earliest. You do not need to do anything else."
+                )),
+                pane: None,
+                commands,
+            };
+        }
+        if waits {
+            sentences.push("After that the history grows by one day each day.".to_owned());
+        }
+        return Fix {
+            steps: Cow::Owned(sentences.join(" ")),
+            pane: None,
+            commands,
+        };
+    }
+    // The size of each log after the command has run, and the disk that both logs can take then: the
+    // new size of a log that gets one, and the size in force of the other.
+    let sizes = commands
+        .iter()
+        .filter_map(|command| match command {
+            FixCommand::LogSize { log, mib } => Some(format!("{} {mib} MB", log.name())),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let total: u64 = rooms
+        .iter()
+        .map(|(_, file, room)| match room {
+            Room::Raise { mib } => u64::from(*mib),
+            _ => file.max / MIB,
+        })
+        .sum();
+    sentences.extend([
+        "Paste the command below into PowerShell run as an administrator.".to_owned(),
+        format!("It sets the maximum size to {sizes} and deletes nothing."),
+        format!("The two logs can then take up to {total} MB of disk."),
+        "History that is gone does not come back, so this control still fails right after the change.".to_owned(),
+        format!("If you make the change today, the control can pass on {day} at the earliest."),
+    ]);
+    Fix {
+        steps: Cow::Owned(sentences.join(" ")),
+        pane: Some(Pane::EventViewer),
+        commands,
+    }
 }
 
 /// The steps that turn the Linux screen lock on, with the longest time that the manifest allows when it names one.
@@ -1256,7 +1430,7 @@ mod tests {
             min: 2_912_200,
             values: Default::default(),
         });
-        let fix = log_days_fix(Some(&min), 31, 12, Some(1_796_255_940)).expect("a fix");
+        let fix = log_days_fix(Some(&min), 31, 12, Some(1_796_255_940), None).expect("a fix");
         assert_eq!(fix.steps, LOG_STEPS);
     }
 
@@ -2576,6 +2750,7 @@ mod windows_steps_tests {
                 security: 31,
                 system: 12,
                 oldest,
+                files: None,
             }]
         };
         let fix = fix_of(
@@ -2606,6 +2781,427 @@ mod windows_steps_tests {
             "{}",
             fix.steps
         );
+    }
+
+    /// A log of `used` and `max` megabytes whose oldest record is `days` old.
+    fn log_file(used: u64, max: u64, days: u64) -> crate::checks::LogFile {
+        crate::checks::LogFile {
+            span_secs: days * 86_400,
+            used: used * MIB,
+            max: max * MIB,
+            policy: None,
+            retain: false,
+        }
+    }
+
+    /// The same log with a policy of `megabytes`.
+    fn with_policy(file: crate::checks::LogFile, megabytes: u64) -> crate::checks::LogFile {
+        crate::checks::LogFile {
+            policy: Some(megabytes * MIB),
+            ..file
+        }
+    }
+
+    /// The fix of a log history of 12 days with the files of both logs, 90 days required.
+    fn log_size_card(security: crate::checks::LogFile, system: crate::checks::LogFile) -> Fix {
+        fix_of(
+            "log_oldest_record_days",
+            "12",
+            Some(&minimum(90)),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+                // 2026-12-02T23:59:00Z.
+                oldest: Some(1_796_255_940),
+                files: Some(LogFiles { security, system }),
+            }],
+        )
+    }
+
+    #[test]
+    fn a_log_that_is_too_small_gets_its_command_and_the_two_sizes_add_up() {
+        // Security is large enough, so only System gets a command; the disk is the new System size
+        // and the Security maximum.
+        let one = log_size_card(log_file(20, 2816, 31), log_file(20, 20, 12));
+        assert_eq!(
+            one.commands,
+            [FixCommand::LogSize {
+                log: EventLog::System,
+                mib: 256
+            }]
+        );
+        assert_eq!(one.pane, Some(Pane::EventViewer));
+        assert!(one.steps.contains("up to 3072 MB of disk"), "{}", one.steps);
+        assert!(one.steps.contains("do not hold 90 days"), "{}", one.steps);
+        assert!(one.steps.contains("can pass on 2027-03-0"), "{}", one.steps);
+        // Both too small: two commands, Security first, one list for one prompt.
+        let both = log_size_card(log_file(20, 20, 3), log_file(20, 20, 12));
+        assert_eq!(
+            both.commands,
+            [
+                FixCommand::LogSize {
+                    log: EventLog::Security,
+                    mib: 1024
+                },
+                FixCommand::LogSize {
+                    log: EventLog::System,
+                    mib: 256
+                }
+            ]
+        );
+        assert_eq!(
+            both.command_text().as_deref(),
+            Some(
+                "& { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 1073741824) { wevtutil sl Security /ms:1073741824 } }\n& { $m = (Get-WinEvent -ListLog System -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 268435456) { wevtutil sl System /ms:268435456 } }"
+            )
+        );
+    }
+
+    #[test]
+    fn logs_that_are_large_enough_say_that_only_time_helps_and_have_no_button() {
+        let wait = log_size_card(log_file(20, 2816, 2), log_file(20, 2816, 2));
+        assert!(wait.commands.is_empty());
+        assert_eq!(wait.pane, None);
+        assert!(
+            wait.steps
+                .starts_with("The logs are large enough for 90 days"),
+            "{}",
+            wait.steps
+        );
+        assert!(
+            wait.steps.contains("can pass on 2027-03-0"),
+            "{}",
+            wait.steps
+        );
+    }
+
+    #[test]
+    fn a_policy_that_sets_the_size_gives_no_button_and_names_the_size_to_ask_for() {
+        let policy = log_size_card(
+            with_policy(log_file(20, 20, 12), 20),
+            log_file(20, 2816, 12),
+        );
+        assert!(policy.commands.is_empty());
+        assert_eq!(policy.pane, None);
+        assert!(
+            policy
+                .steps
+                .starts_with("A policy sets the maximum size of the Security log to 20 MB"),
+            "{}",
+            policy.steps
+        );
+        assert!(policy.steps.contains("at least 256 MB"), "{}", policy.steps);
+    }
+
+    #[test]
+    fn the_card_names_the_new_size_of_each_log_and_not_only_their_sum() {
+        // Security wraps in 1 day and System in 3, 90 days required.
+        let both = log_size_card(log_file(20, 20, 1), log_file(20, 20, 3));
+        assert!(
+            both.steps.contains(
+                "It sets the maximum size to Security 2816 MB, System 1024 MB and deletes nothing."
+            ),
+            "{}",
+            both.steps
+        );
+        assert!(
+            both.steps.contains("up to 3840 MB of disk"),
+            "{}",
+            both.steps
+        );
+        // One log gets a command: only it is named.
+        let one = log_size_card(log_file(20, 2816, 31), log_file(20, 20, 3));
+        assert!(
+            one.steps
+                .contains("It sets the maximum size to System 1024 MB and deletes nothing."),
+            "{}",
+            one.steps
+        );
+    }
+
+    #[test]
+    fn a_policy_that_windows_has_not_read_yet_is_no_size_in_force_and_makes_no_promise_to_wait() {
+        // The System log is limited to 20 MB, a policy of 3072 MB applies after a restart.
+        let pending = log_size_card(
+            log_file(20, 2816, 31),
+            with_policy(log_file(20, 20, 1), 3072),
+        );
+        assert!(pending.commands.is_empty());
+        assert_eq!(pending.pane, None);
+        assert!(
+            pending.steps.contains("The company policy sets the maximum size of the System log to 3072 MB, and it applies after the Event Log service restarts or the computer restarts."),
+            "{}",
+            pending.steps
+        );
+        assert!(
+            pending
+                .steps
+                .contains("Until then the log is limited to 20 MB."),
+            "{}",
+            pending.steps
+        );
+        for promise in [
+            "large enough",
+            "only time helps",
+            "grows by one day",
+            "Ask the person",
+        ] {
+            assert!(
+                !pending.steps.contains(promise),
+                "{promise}: {}",
+                pending.steps
+            );
+        }
+        // A policy that is smaller than the need asks for the size, and still has no button.
+        let small = log_size_card(
+            log_file(20, 2816, 31),
+            with_policy(log_file(20, 20, 1), 1024),
+        );
+        assert!(small.commands.is_empty());
+        assert!(
+            small
+                .steps
+                .contains("Ask the person who manages the policy to set at least 2816 MB."),
+            "{}",
+            small.steps
+        );
+    }
+
+    #[test]
+    fn a_pending_policy_that_holds_the_days_says_restart_and_one_that_does_not_asks_for_a_size() {
+        let logs = |security, system| log_size_card(security, system);
+        // The Security log is limited to 2816 MB, which holds the 1800 MB of 90 days, and the policy
+        // of 1024 MB applies after the restart: enough until then, too small after it.
+        let later = logs(
+            with_policy(log_file(20, 2816, 1), 1024),
+            log_file(20, 2816, 31),
+        );
+        assert!(later.commands.is_empty());
+        assert!(
+            later.steps.contains(
+                "Until the restart the log holds 90 days of history, but the size of the policy does not."
+            ) && later
+                .steps
+                .contains("Ask the person who manages the policy to set at least 2816 MB."),
+            "{}",
+            later.steps
+        );
+        assert!(
+            !later.steps.contains("Restart the computer."),
+            "{}",
+            later.steps
+        );
+        // 20 MB in 6 hours is 7200 MB for 90 days, above the 3840 MB of the app, and the policy of
+        // 8192 MB holds it after the restart: restart, and nobody has to be told.
+        let six_hours = crate::checks::LogFile {
+            span_secs: 6 * 3_600,
+            ..log_file(20, 20, 1)
+        };
+        let restart = logs(with_policy(six_hours, 8192), log_file(20, 2816, 31));
+        assert!(restart.commands.is_empty());
+        assert!(
+            restart.steps.contains(
+                "Restart the computer. After that, the size of the policy holds 90 days of history."
+            ),
+            "{}",
+            restart.steps
+        );
+        assert!(!restart.steps.contains("Tell IT"), "{}", restart.steps);
+        assert!(
+            !restart.steps.contains("Ask the person"),
+            "{}",
+            restart.steps
+        );
+    }
+
+    #[test]
+    fn a_pending_policy_below_a_need_above_the_largest_size_names_the_policy_and_asks_it() {
+        // The maximum of 8192 MB holds the 7200 MB of 90 days now. The policy of 4096 MB applies after
+        // the restart and does not hold them, so the card names it and asks IT to raise it, no Tell IT.
+        let six_hours = crate::checks::LogFile {
+            span_secs: 6 * 3_600,
+            ..log_file(20, 8192, 1)
+        };
+        let card = log_size_card(with_policy(six_hours, 4096), log_file(20, 2816, 31));
+        assert!(card.commands.is_empty(), "{}", card.steps);
+        assert!(
+            card.steps.contains("The company policy sets the maximum size of the Security log to 4096 MB")
+                && card.steps.contains("Until the restart the log holds 90 days of history, but the size of the policy does not.")
+                && card.steps.contains("Ask the person who manages the policy to set at least 11008 MB."),
+            "{}",
+            card.steps
+        );
+        assert!(!card.steps.contains("Tell IT"), "{}", card.steps);
+    }
+
+    #[test]
+    fn a_pending_policy_that_windows_cannot_hold_says_tell_it_and_names_no_size() {
+        // The reviewer's input: 1536 MB in one hour, a maximum of 3072 MB and a policy of 512 MB.
+        let hour = crate::checks::LogFile {
+            span_secs: 3_600,
+            used: 1_536 * MIB,
+            max: 3_072 * MIB,
+            policy: Some(512 * MIB),
+            retain: false,
+        };
+        let card = log_size_card(hour, log_file(20, 2816, 31));
+        assert!(card.commands.is_empty(), "{}", card.steps);
+        assert!(
+            card.steps
+                .contains("The company policy sets the maximum size of the Security log to 512 MB"),
+            "{}",
+            card.steps
+        );
+        assert!(card.steps.ends_with("Tell IT."), "{}", card.steps);
+        assert!(!card.steps.contains("Ask the person"), "{}", card.steps);
+    }
+
+    #[test]
+    fn a_log_with_records_of_less_than_an_hour_shows_no_button_and_asks_to_check_again_later() {
+        let short = crate::checks::LogFile {
+            span_secs: 59 * 60,
+            ..log_file(20, 20, 1)
+        };
+        // The other log needs a size, but the card makes no offer until both rates are known.
+        let card = log_size_card(short, log_file(20, 20, 12));
+        assert!(card.commands.is_empty());
+        assert_eq!(card.pane, None);
+        assert!(card.steps.ends_with("Check again later."), "{}", card.steps);
+        // A log that is too busy still tells IT first.
+        let busy = log_size_card(short, log_file(60, 20, 1));
+        assert!(busy.steps.ends_with("Tell IT."), "{}", busy.steps);
+    }
+
+    #[test]
+    fn a_policy_on_one_log_and_a_size_to_raise_on_the_other_name_both() {
+        let both = log_size_card(with_policy(log_file(20, 20, 12), 20), log_file(20, 20, 12));
+        // The System log gets its command, and the card says why the Security log gets none.
+        assert_eq!(
+            both.commands,
+            [FixCommand::LogSize {
+                log: EventLog::System,
+                mib: 256
+            }]
+        );
+        assert!(
+            both.steps
+                .contains("A policy sets the maximum size of the Security log to 20 MB"),
+            "{}",
+            both.steps
+        );
+        assert!(both.steps.contains("at least 256 MB"), "{}", both.steps);
+        assert!(
+            both.steps
+                .contains("It sets the maximum size to System 256 MB"),
+            "{}",
+            both.steps
+        );
+        // Two logs under a policy that is not read yet name both policies.
+        let pending = log_size_card(
+            with_policy(log_file(20, 20, 12), 3072),
+            with_policy(log_file(20, 20, 12), 3072),
+        );
+        assert!(pending.commands.is_empty());
+        for name in ["Security", "System"] {
+            assert!(
+                pending.steps.contains(&format!(
+                    "sets the maximum size of the {name} log to 3072 MB"
+                )),
+                "{name}: {}",
+                pending.steps
+            );
+        }
+    }
+
+    #[test]
+    fn the_card_says_that_a_log_overwrites_only_when_it_does() {
+        let retaining = |file: crate::checks::LogFile| crate::checks::LogFile {
+            retain: true,
+            ..file
+        };
+        let overwrites = log_size_card(log_file(20, 20, 3), log_file(20, 2816, 2));
+        assert!(
+            overwrites
+                .steps
+                .contains("When the Security log is full, Windows overwrites its oldest events."),
+            "{}",
+            overwrites.steps
+        );
+        let retains = log_size_card(retaining(log_file(20, 20, 3)), log_file(20, 2816, 2));
+        assert!(
+            retains.steps.contains("The Security log keeps its old events, so when it is full Windows refuses new events unless archiving is set."),
+            "{}",
+            retains.steps
+        );
+        assert!(!retains.steps.contains("overwrites"), "{}", retains.steps);
+        // One log of each kind gets its own sentence.
+        let mixed = log_size_card(log_file(20, 20, 3), retaining(log_file(20, 20, 3)));
+        assert!(
+            mixed
+                .steps
+                .contains("When the Security log is full, Windows overwrites"),
+            "{}",
+            mixed.steps
+        );
+        assert!(
+            mixed.steps.contains("The System log keeps its old events"),
+            "{}",
+            mixed.steps
+        );
+    }
+
+    #[test]
+    fn a_log_that_is_only_hours_old_is_too_busy_when_the_real_span_asks_for_more_than_the_largest_size()
+     {
+        let young = crate::checks::LogFile {
+            span_secs: 2 * 3_600,
+            ..log_file(20, 20, 1)
+        };
+        let busy = log_size_card(young, log_file(20, 2816, 31));
+        assert!(busy.commands.is_empty());
+        assert!(busy.steps.ends_with("Tell IT."), "{}", busy.steps);
+    }
+
+    #[test]
+    fn a_log_that_is_too_busy_for_the_largest_size_tells_it() {
+        let busy = log_size_card(log_file(60, 20, 1), log_file(20, 20, 12));
+        assert!(busy.commands.is_empty());
+        assert_eq!(busy.pane, Some(Pane::EventViewer));
+        assert!(
+            busy.steps.contains("even 3840 MB") && busy.steps.ends_with("Tell IT."),
+            "{}",
+            busy.steps
+        );
+    }
+
+    #[test]
+    fn a_log_history_without_the_files_or_without_a_day_keeps_the_steps_and_has_no_command() {
+        let logs = |oldest, files| {
+            [Cause::LogDays {
+                security: 31,
+                system: 12,
+                oldest,
+                files,
+            }]
+        };
+        let files = Some(LogFiles {
+            security: log_file(20, 20, 12),
+            system: log_file(20, 20, 12),
+        });
+        for (required, causes) in [
+            (Some(minimum(90)), logs(Some(1_796_255_940), None)),
+            (Some(minimum(90)), logs(None, files)),
+            (None, logs(Some(1_796_255_940), files)),
+        ] {
+            let fix = fix_of("log_oldest_record_days", "12", required.as_ref(), &causes);
+            assert!(fix.commands.is_empty());
+            assert!(
+                fix.steps
+                    .contains("Do not lower a size that is already larger"),
+                "{}",
+                fix.steps
+            );
+        }
     }
 
     #[test]
@@ -2664,7 +3260,7 @@ mod windows_steps_tests {
         );
         assert_eq!(commands.lines().count(), 2);
         // The steps are one text, not one for each part.
-        assert_eq!(both.steps.matches("Run the command below").count(), 1);
+        assert_eq!(both.steps.matches("the command below").count(), 1);
         let one = fix_of("process_audit", "off", None, &[Cause::AuditCommandLineOff]);
         let command = one.command_text().unwrap();
         assert!(!command.contains("auditpol"), "{command}");

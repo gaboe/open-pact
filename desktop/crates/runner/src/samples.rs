@@ -823,8 +823,28 @@ pub fn report_why_log() -> Report {
     )
 }
 
-/// The check of `report_why_log`: both logs, and the shorter one counts.
+/// The check of `report_why_log`: both logs, and the shorter one counts. The Security log holds
+/// 60 MB of 64 MB over 31 days, so 30 days need 58 MB and it is large enough. The System log holds
+/// 20 MB of 20 MB over 12 days, so 30 days need 50 MB: the card offers a command that sets 256 MB.
 pub fn why_log_check() -> ClaimReport {
+    log_check(20)
+}
+
+/// The check of the sample after the click: the same logs, and the System log is 256 MB large, so
+/// both logs are large enough and the card has no command, only the day.
+pub fn why_log_wait_check() -> ClaimReport {
+    log_check(256)
+}
+
+/// A log history of 31 and 12 days, 30 required, where the System log is `system_max_mib` MB large.
+fn log_check(system_max_mib: u64) -> ClaimReport {
+    let file = |used_mib: u64, max_mib: u64, days: u64| open_pact_client::LogFile {
+        span_secs: days * 86_400,
+        used: used_mib << 20,
+        max: max_mib << 20,
+        policy: None,
+        retain: false,
+    };
     why_check(
         "log_oldest_record_days",
         ControlValue::Integer(12),
@@ -833,6 +853,10 @@ pub fn why_log_check() -> ClaimReport {
             system: 12,
             // 2026-11-04T14:30:00Z, 12 days before the check: the oldest record of the System log.
             oldest: Some(1793802600),
+            files: Some(open_pact_client::LogFiles {
+                security: file(60, 64, 31),
+                system: file(20, system_max_mib, 12),
+            }),
         }],
     )
 }

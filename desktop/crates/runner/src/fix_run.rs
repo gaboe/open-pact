@@ -12,7 +12,7 @@ use crate::update::{
     windows_system_folder,
 };
 use crate::{CommandLog, End, Runner};
-use open_pact_client::{FixCommand, FixRun, Tool};
+use open_pact_client::{FixCommand, FixRun, Tool, log_guard};
 use open_pact_core::ControlValue;
 use std::path::Path;
 use std::time::Duration;
@@ -42,12 +42,14 @@ pub enum Ran {
 }
 
 /// The program file of a tool that the app runs, in the system folder. `None` for every other
-/// tool: the app runs only the registry, the audit policy and the account policy of `net.exe`.
+/// tool: the app runs only the registry, the audit policy, the account policy of `net.exe` and the
+/// size of an event log with `wevtutil.exe`.
 fn windows_file(tool: Tool) -> Option<&'static str> {
     match tool {
         Tool::Reg => Some("reg.exe"),
         Tool::Auditpol => Some("auditpol.exe"),
         Tool::Net => Some("net.exe"),
+        Tool::Wevtutil => Some("wevtutil.exe"),
         _ => None,
     }
 }
@@ -105,7 +107,9 @@ fn guard(command: &FixCommand) -> Option<(String, String)> {
 /// The PowerShell script that runs the steps of `commands` in order. A step that ends with a code
 /// other than 0 ends the script with that code. The script ends with 0 when every step passed. A
 /// command with a limit runs only when the setting that it raises is missing, 0 or looser than the
-/// new value (see `guard`), so a stricter value that another hand set stays. When every command
+/// new value (see `guard`), so a stricter value that another hand set stays. The size of a log is
+/// set only when its current maximum is smaller than the new one (the condition of `log_guard`,
+/// which the copy box shows too), so a larger log that another hand set stays. When every command
 /// was guarded and skipped, the script ends with `NOTHING_WRITTEN`.
 fn windows_script(folder: &str, commands: &[FixCommand]) -> Result<String, String> {
     let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
@@ -118,6 +122,16 @@ fn windows_script(folder: &str, commands: &[FixCommand]) -> Result<String, Strin
         if let Some((read, condition)) = &guarded {
             script.push_str(&format!("{read}\nif ({condition}) {{\n"));
         }
+        let log_closing = match command {
+            FixCommand::LogSize { log, mib } => {
+                // The same condition as the copy box. It reads the maximum in force as bytes from
+                // Windows, not the registry value, which a policy can leave behind, and a log that
+                // cannot be read, which is not a number, sets no size.
+                script.push_str(&format!("{} {{\n", log_guard(*log, *mib)));
+                "}\n}\n"
+            }
+            _ => "",
+        };
         for step in command.steps() {
             let Some(file) = windows_file(step.tool) else {
                 return Err("This command does not run in the app.".to_owned());
@@ -138,6 +152,7 @@ fn windows_script(folder: &str, commands: &[FixCommand]) -> Result<String, Strin
         if guarded.is_some() {
             script.push_str("}\n");
         }
+        script.push_str(log_closing);
     }
     if tracks {
         script.push_str(&format!("if (-not $wrote) {{ exit {NOTHING_WRITTEN} }}\n"));
@@ -257,6 +272,7 @@ fn run_call(runner: &Runner, program: &Path, args: &[String], wait: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_pact_client::EventLog;
 
     /// The Windows system folder that the tests pass, so their expected text is the same on every
     /// machine.
@@ -430,6 +446,81 @@ mod tests {
     }
 
     #[test]
+    fn the_script_of_the_log_sizes_runs_wevtutil_of_the_system_folder_once_for_each_log() {
+        let script = script_of(&[
+            FixCommand::LogSize {
+                log: EventLog::Security,
+                mib: 2816,
+            },
+            FixCommand::LogSize {
+                log: EventLog::System,
+                mib: 256,
+            },
+        ]);
+        assert_eq!(
+            script,
+            "$ErrorActionPreference = 'Stop'\n\
+             & { $m = (Get-WinEvent -ListLog Security -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 2952790016) {\n\
+             & 'C:\\Windows\\System32\\wevtutil.exe' 'sl' 'Security' '/ms:2952790016'\n\
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\
+             }\n\
+             }\n\
+             & { $m = (Get-WinEvent -ListLog System -ErrorAction Stop).MaximumSizeInBytes; if ($m -is [long] -and $m -lt 268435456) {\n\
+             & 'C:\\Windows\\System32\\wevtutil.exe' 'sl' 'System' '/ms:268435456'\n\
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\
+             }\n\
+             }\n\
+             exit 0"
+        );
+    }
+
+    /// The log is set only when the maximum in force is smaller than the new one: a card that is
+    /// older than a larger size that another hand set must not lower it. The condition is the one
+    /// that the copy box shows, so the pasted command and the button cannot differ.
+    #[test]
+    fn the_log_size_is_set_only_when_the_maximum_in_force_is_smaller_and_the_copy_box_says_so() {
+        for (log, mib) in [(EventLog::Security, 2816), (EventLog::System, u32::MAX)] {
+            let command = FixCommand::LogSize { log, mib };
+            let script = script_of(&[command]);
+            // Every line of the copy box is the guarded line of the script, on one line.
+            for line in command.text().lines() {
+                let (guard, write) = line.rsplit_once(" { ").unwrap();
+                assert!(script.contains(guard), "{script}");
+                assert!(write.starts_with("wevtutil sl "), "{line}");
+            }
+            assert!(
+                script.contains(&format!("{} {{", log_guard(log, mib))),
+                "{script}"
+            );
+        }
+        let script = script_of(&[FixCommand::LogSize {
+            log: EventLog::System,
+            mib: u32::MAX,
+        }]);
+        // The size of the guard is the size of the command, also when the number was out of range.
+        assert!(script.contains("-lt 4026531840) {"), "{script}");
+        assert!(script.contains("'/ms:4026531840'"), "{script}");
+        // The write sits inside the guard, and the guard closes before the end.
+        let guard = script.find("$m = (Get-WinEvent").unwrap();
+        let write = script.find("wevtutil.exe").unwrap();
+        assert!(guard < write && script.find("}\nexit 0").is_some_and(|end| write < end));
+        // A guard and a command with no guard sit side by side without spoiling each other.
+        let mixed = script_of(&[
+            FixCommand::PasswordLength { chars: 10 },
+            FixCommand::LogSize {
+                log: EventLog::System,
+                mib: 256,
+            },
+        ]);
+        assert_eq!(mixed.matches("Get-WinEvent").count(), 1, "{mixed}");
+        assert!(
+            mixed.find("net.exe").unwrap() < mixed.find("Get-WinEvent").unwrap(),
+            "{mixed}"
+        );
+        assert!(mixed.ends_with("}\nexit 0"), "{mixed}");
+    }
+
+    #[test]
     fn one_script_runs_every_command_of_a_card_in_order_so_one_prompt_covers_it() {
         let script = script_of(&[
             FixCommand::AuditProcessCreation,
@@ -453,10 +544,7 @@ mod tests {
             FixCommand::SecureBootFirmware,
             FixCommand::Gatekeeper,
         ] {
-            assert!(
-                windows_script(SYSTEM, &[command]).is_err(),
-                "{command:?}"
-            );
+            assert!(windows_script(SYSTEM, &[command]).is_err(), "{command:?}");
         }
     }
 
