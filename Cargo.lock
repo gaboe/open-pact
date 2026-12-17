@@ -1648,7 +1648,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "open-pact-client"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "open-pact-core"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "open-pact-gateway"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "open-pact-witness"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3828,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "clap",
