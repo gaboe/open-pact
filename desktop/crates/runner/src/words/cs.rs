@@ -2868,8 +2868,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte FileVault v Nastavení systému > Soukromí a zabezpečení > FileVault.",
     ),
     (
-        "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
-        "Nainstalujte aktualizace bezpečnostních dat: Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace.",
+        "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
+        "Nainstalujte čekající aktualizace: Nastavení systému > Obecné > Aktualizace softwaru > Zkontrolovat aktualizace. Automatické aktualizace nechte zapnuté.",
     ),
     (
         "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of the last accepted check run in the foreground, such as Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",

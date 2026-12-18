@@ -1405,7 +1405,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("preboot_auth", Os::Windows) if value == "none" => Some(GENERIC_UNKNOWN_STEPS),
         ("preboot_auth", Os::Windows) => Some(PREBOOT_UNKNOWN_STEPS),
         ("antimalware_signature_age_days", Os::Macos) => Some(
-            "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
+            "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
         ),
         ("antimalware_signature_age_days", Os::Linux) => Some(CLAMAV_ASK_IT_STEPS),
         ("web_protection", Os::Macos) => Some(
