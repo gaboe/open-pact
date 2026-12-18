@@ -2869,7 +2869,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Install any available updates in System Settings > General > Software Update. Under Automatic Updates, keep “Install system data files and security updates” on.",
-        "Nainstalujte dostupné aktualizace v Nastavení systému > Obecné > Aktualizace softwaru. V části Automatické aktualizace nechte zapnuté „Instalovat systémové soubory a bezpečnostní aktualizace“.",
+        "Nainstalujte dostupné aktualizace v Nastavení systému > Obecné > Aktualizace softwaru. V části Automatické aktualizace nechte zapnuté „Instalovat systémové soubory a\u{a0}bezpečnostní aktualizace“.",
     ),
     (
         "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of the last accepted check run in the foreground, such as Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",
