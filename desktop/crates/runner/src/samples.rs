@@ -130,7 +130,7 @@ fn base() -> Report {
             issue(
                 Urgency::Warning,
                 "Gateway at 2026-11-16T10:53:00Z: antimalware_signature_age_days = 4, <= 3 required, access ends in 19h",
-                "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
+                "Install any available updates in System Settings > General > Software Update. Under Automatic Updates, keep “Install system data files and security updates” on.",
                 None,
                 "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
@@ -298,7 +298,7 @@ pub fn report_needs_action() -> Report {
         vpn_issue(),
         finding(
             "Gateway at 2026-11-16T14:10:35Z: antimalware_signature_age_days = 4, <= 3 required, access ends in 19h",
-            "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
+            "Install any available updates in System Settings > General > Software Update. Under Automatic Updates, keep “Install system data files and security updates” on.",
         ),
         finding(
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
@@ -344,7 +344,7 @@ pub fn report_current_state() -> Report {
     report.issues = vec![
         finding(
             "Gateway at 2026-11-16T10:00:00Z: antimalware_signature_age_days = 6, <= 3 required",
-            "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
+            "Install any available updates in System Settings > General > Software Update. Under Automatic Updates, keep “Install system data files and security updates” on.",
         ),
         finding(
             "Gateway at 2026-11-16T10:00:00Z: password_min_length = 4, >= 10 required",
@@ -455,7 +455,7 @@ pub fn report_denied() -> Report {
                 "Gateway at {}: antimalware_signature_age_days = 6, <= 3 required, grace 1d ended",
                 check.sent_at
             ),
-            "Install the pending updates: System Settings > General > Software Update > Check for Updates. Keep Automatic Updates on.",
+            "Install any available updates in System Settings > General > Software Update. Under Automatic Updates, keep “Install system data files and security updates” on.",
             Some("open-pact-client check"),
             &deadline,
         ),
