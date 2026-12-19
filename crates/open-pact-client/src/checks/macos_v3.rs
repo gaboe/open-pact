@@ -23,6 +23,9 @@ const REMEDIATOR: &str =
 const HISTORY: &str = "/Library/Receipts/InstallHistory.plist";
 const SCAN_SERVICE: &str = "com.apple.XProtect.daemon.scan";
 const SYSTEM_PROFILER: &str = "/usr/sbin/system_profiler";
+/// `system_profiler` asks findmydeviced for the Activation Lock state. It usually ends in a quarter
+/// of a second, but on a busy Mac one run took over 3 s, the shared limit of `exec::TIMEOUT`.
+const SYSTEM_PROFILER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn command(program: &str, args: &[&str]) -> Option<String> {
     run_status(program, args)
@@ -42,7 +45,16 @@ struct SystemProfilerHardwareItem {
 }
 
 pub fn remote_wipe() -> Reading {
-    remote_wipe_from(command(SYSTEM_PROFILER, &["-json", "SPHardwareDataType"]).as_deref())
+    remote_wipe_from(
+        super::exec::run_status_with_timeout(
+            SYSTEM_PROFILER,
+            &["-json", "SPHardwareDataType"],
+            SYSTEM_PROFILER_TIMEOUT,
+        )
+        .filter(|r| r.success)
+        .map(|r| r.text)
+        .as_deref(),
+    )
 }
 
 fn remote_wipe_from(text: Option<&str>) -> Reading {
