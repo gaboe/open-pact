@@ -24,11 +24,11 @@ Never release a version lower than one that testers have installed: an MSI with 
 
 When a hosted runner never acquires a macOS job, GitHub cancels it, and `rerun-no-runner.yml` reruns the failed jobs of a `desktop`, `control-contracts` or `client-release` run, up to attempt 3. It reruns only when that is the only failure. The rule is in `crates/xtask/src/rerun_no_runner.rs`.
 
-## Update a dependency younger than 7 days
+## Update a dependency younger than 3 days
 
-`.cargo/config.toml` sets `global-min-publish-age = "7 days"`, so cargo does not select a crate version that is younger than 7 days. Keep this rule. Cargo has no per-crate exception, so when a necessary update needs a younger version, update only that crate once:
+`.cargo/config.toml` sets `global-min-publish-age = "3 days"`, so cargo does not select a crate version that is younger than 3 days. Keep this rule. Cargo has no per-crate exception, so when a necessary update needs a younger version, update only that crate once:
 
-1. Use this procedure only when the crate version in the lock file is yanked or has a security advisory, and the fix is younger than 7 days. A routine update waits for the 7 days.
+1. Use this procedure only when the crate version in the lock file is yanked or has a security advisory, and the fix is younger than 3 days. A routine update waits for the 3 days.
 2. Run the update in each workspace whose lock file has the crate: `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>`, in the repository root, in `desktop/` and in `crates/open-pact-tear`. Set the variable for this one command only; never put it in a config file, a script, or CI.
 3. Check that the lock file diff changes only that crate, that `cargo metadata --format-version 1 --locked` passes in each of these workspaces without the variable, and that `cargo deny check` passes in the root and in `desktop/`. Cargo applies the rule only when it selects new versions, so the locked version builds without it.
 4. In the commit message, give the reason (the yank or the advisory) and the publish date of the new version.
