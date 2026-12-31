@@ -352,10 +352,14 @@ ManifestVersion: 1.28.0
 {head}PackageLocale: en-US
 Publisher: gaboe
 PublisherUrl: https://github.com/gaboe
+PrivacyUrl: {repo_url}/blob/main/docs/privacy.md
 PackageName: open-pact client
 PackageUrl: {repo_url}
 License: MIT
 ShortDescription: "Verifiable security checks for personally owned devices"
+Description: |-
+  The client checks the security settings that a company manifest lists. It sends signed claims to that company's gateway, and a compliant device gets a short-lived VPN client certificate.
+  Status: proof of concept, not for production.
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
 "#

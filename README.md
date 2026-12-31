@@ -13,7 +13,7 @@ Status: proof of concept, not for production. On macOS, `join` tries a Secure En
 
 ## Guides
 
-See the [deployment and client guides](docs/README.md).
+See the [deployment and client guides](docs/README.md). The [privacy policy](docs/privacy.md) lists the data that the client sends and the gateway stores.
 
 ## Run
 
