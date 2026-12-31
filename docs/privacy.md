@@ -102,15 +102,15 @@ The company runs the gateway. The gateway software stores these records.
 The company can use [Microsoft Entra ID sign-in](entra.md). Then:
 
 - Your browser connects to Microsoft, which is asked for your identity, profile and e-mail address. The gateway sets a cookie in your browser.
-- The gateway keeps the sign-in state, a one-time number, a verification value and the creation time. It removes them when Microsoft sends you back, or at a later sign-in once they are more than ten minutes old.
+- The gateway keeps the sign-in state, a one-time number, a verification value and the creation time in its database. It removes the record when it processes a callback with matching browser state and a sign-in code. A later sign-in removes records older than ten minutes.
 - The gateway sends Microsoft the sign-in code, its own application credentials, its return address and the verification value, and gets an identity token. It can also fetch the public signing keys of Microsoft.
-- The gateway stores your account ID, e-mail address and name with the invitation, uses your e-mail address (at most 200 characters) as the invitation note, and writes your e-mail address and account ID to its server log.
+- The gateway keeps your account ID, display name if supplied, and your sign-in name or e-mail address with the invitation. It prefers the sign-in name when Microsoft supplies it. It uses up to 200 characters of that value as the invitation note. It writes up to 100 characters of that value and of the account ID to the server log. The success page shows the chosen value and the invitation.
 
 **IP address and server logs**
 
 The gateway uses the source address of the incoming connection to limit requests for one-time numbers, failed enrolments and Entra sign-ins. It keeps short-term counts in memory and groups ordinary IPv6 addresses by their network prefix. It does not write the address to its database or log. A proxy of the company can see and log your original address.
 
-Server logs include activity of the transparency log, details of sign-in problems and the expiry time of invitations. An error in sending an event to the SIEM (see below) after an automatic approval can include the device pseudonym. If the company turns on the log of slow requests, it records the route, method, status class and duration.
+Server logs include activity of the transparency log, details of sign-in problems and the expiry time of invitations. If the gateway cannot prepare a SIEM event after automatically approving a device, it logs a warning with the device pseudonym. If the company turns on the log of slow requests, it records the route, method, status class and duration.
 
 **SIEM export**
 
@@ -132,10 +132,10 @@ The client and the desktop apps also connect to these hosts. Your computer shows
 
 | Connection | What starts it | How to turn it off |
 | --- | --- | --- |
-| Update check: GitHub, for the latest release | `status --online` on an enrolled device. The desktop apps at start and every 24 hours, and from **Check for Updates**. The client app also each time it reads the status, for example every 15 minutes on the status screen. A Windows desktop app from Scoop reads the Scoop bucket on GitHub. | Set `OPEN_PACT_NO_UPDATE_CHECK=1` in the environment of the client or the app. |
+| Update check: GitHub, for the latest release | `status --online` on an enrolled device. The desktop apps at start and every 24 hours, and from **Check for Updates**. The client app also each time it reads the status, for example every 15 minutes on the status screen. A Windows desktop app from Scoop reads the Scoop bucket on GitHub. When the command-line client checks for an update, it sends its installed version to GitHub in the request header. | Set `OPEN_PACT_NO_UPDATE_CHECK=1` in the environment of the client or the app. |
 | Release notes and release page: GitHub | You open the notes of an offered update, or follow the link to the release page. After an update, the app shows the notes that it includes. If it includes none, opening them opens the release page. | Do not open them. |
 | Downloads: GitHub or your package manager | An app update can download an installer script and release files, or run the package manager. The Windows instructions for the system client download release files and Cosign (a signature checker) when you run them. The page after an Entra sign-in can link to a download site that the company sets. | Do not start the update or the download. |
-| VPN probe: the addresses in the schedule of the signed manifest, to see whether the VPN is up. A host name can need a DNS lookup. With a server name, the client also sends that name and an HTTPS request. | The scheduled job at each wake, `status --online` and the desktop app status. | `schedule off` stops the job. A status read still probes. |
+| VPN probe: the addresses in the schedule of the signed manifest, to see whether the VPN is up. A host name can need a DNS lookup. With a server name, the client also sends that name and an HTTPS request. | When the signed manifest sets VPN probe addresses, the scheduled job and online status can probe them. | Turning off the scheduled job stops its probes. Online status can still probe. |
 | `softwareupdate` on macOS, which asks Apple for pending updates | A check run or `check --dry-run`, only if the manifest lists `antimalware_signature_age_days@2`. | It is part of that check. |
 | Microsoft Entra ID sign-in, in your browser | You open the `/join` link of the company. | Do not open the link. Ask the company for an invitation instead. |
 | Kubernetes API of the company, from the admin app | You use the admin app with a selected cluster. | Do not use the admin app. |
@@ -165,7 +165,7 @@ This cleanup does not delete these:
 - invitations, with their notes and Entra ID data
 - transparency log entries, manifest versions, witness signatures and server logs
 - SIEM files and copies in a SIEM
-- backups made earlier. A backup can still hold claims and their encrypted month keys. Reading them also needs the key of the operator.
+- backups made earlier. Backups can still hold claims and their encrypted month keys. Reading an encrypted claim also requires the operator's key. Older gateway versions stored claims without this encryption. Those copies can remain readable in earlier backups and database logs.
 
 The gateway software has no command that deletes a device record or an invitation. A revoked device keeps its records. Ask the company how long it keeps them.
 
@@ -178,7 +178,7 @@ Most client files stay until you remove them or run `uninstall`. The client repl
 - Read the manifest before you sign it. `join` shows it.
 - Run `open-pact-client check --dry-run` on a joined device to preview a claim. It does not send the claim or make a signed request about your device. It still requests the manifest and log data from the gateway, and it can start `softwareupdate` (see [Other network connections](#other-network-connections)).
 - Run `open-pact-client log show` to read what the client recorded of its sends and the answers.
-- Run `open-pact-client schedule off` to stop automatic sending. If you later sign a new manifest that has a schedule, sending can turn on again, once your join is complete and the scheduled job is ready.
+- Run `open-pact-client schedule off` to stop automatic sending. For a Windows SYSTEM job, ask an administrator to follow the removal instructions that the command displays. If you later sign a new manifest that has a schedule, sending can turn on again once your join is complete and the scheduled job is ready.
 - Do not accept a changed manifest. The client then keeps to the controls of the manifest that you signed, your automatic-sending setting stays as it was, and the gateway can deny claims or access.
 - Run `open-pact-client uninstall` to remove the client data. It does not tell the company.
 - Ask the company to revoke your device, or to answer a request about your data.
