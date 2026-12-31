@@ -6,28 +6,33 @@ This policy covers the open-pact client (the `open-pact-client` command line), b
 
 ## Who is responsible
 
-The open-pact project publishes software. It runs no gateway. It receives no claims, keys or telemetry from users.
+The open-pact project publishes software. It runs no gateway. It receives no claims, keys or telemetry from users. A claim is a signed report about the security settings of your device.
 
-You join the gateway of a company. That company is the data controller. It decides which settings your device reports, how long it keeps the claims and who receives them. The manifest that the company signs names the controller in `data_controller`.
+You join the gateway of a company. That company is the data controller. It decides which settings your device reports, how long it keeps the claims and who receives them. These rules are in the manifest, a file that the company signs. The manifest names the controller in `data_controller`.
 
 ## What stays on your device
 
 - Private keys. The client makes a device key, an owner key and a VPN key. It sends their public keys and signatures, never a private key. The owner key and the VPN key are files. [Security](#security) says where the device key is.
-- The claim log, `claims.jsonl`. It holds every claim that the client sent and every answer, byte for byte. The client does not delete entries from it.
+- The claim log, `claims.jsonl`. It keeps the exact bytes of a claim request and of the answer after the client reads the full answer. It also keeps the HTTP status, the origin of the gateway address and the device pseudonym (an identifier made from the device key). A lost or unreadable answer can leave no record of the send. The client does not delete entries from the log.
 - The reasons behind a failed check, such as the name of a browser profile. The client never signs or sends them.
 - The other client files, such as the signed manifest and the VPN certificate. [The file table in the README](../README.md#run) lists them.
-- The settings of the desktop apps, such as the language, in `open-pact-app/settings.json` in the configuration folder of your operating system.
+- The settings of the client app, such as the language, in `open-pact-app/settings.json` in the configuration folder of your operating system.
+- The settings of the admin app in `open-pact-admin/settings.json`: cluster context, namespace, `kubectl` path and appearance. The app also keeps copies of earlier manifests in `open-pact-admin/backups` in the local data folder.
 
 ## What the client sends to the company gateway
 
+The transparency log is a list of records on the gateway that only grows. A checkpoint is its signed state at one size. Witnesses are outside services that also sign checkpoints. A hash is a short fingerprint of some data.
+
 | When | What the client sends |
 | --- | --- |
-| Join, before you sign | Requests for public data of the gateway, such as the manifest and the log key. They hold no data about your device. |
+| Join, before you sign | Requests for public data of the gateway, such as the manifest and the log key. They carry no device key or pseudonym. |
 | Join, when you sign | The manifest with the company signature, your owner public key and your signature on the manifest, the device public key, the invitation code, and a signature of the owner key and of the device key on the enrolment. |
 | Join, while you wait for approval | Signed requests for the state of your device and your log entries: the device pseudonym, the device public key, a one-time number and a signature. |
 | Accept a changed manifest | The device pseudonym, the device public key, a one-time number, the hashes of the old and the new manifest, your owner public key and the signatures. |
 | Check, by hand or by the scheduled job | Requests for the manifest and the log, and a signed request like the one above. Then the claim and the VPN certificate request. |
 | `status --online`, the desktop app status, `log prove` and the history of the company rules | Requests for the manifest and the log. Requests about your device are signed, as above. |
+
+A request for the transparency log or for the history of the company rules can include the witness rules from your signed manifest. A request that proves that two checkpoints agree includes their sizes. Every connection shows your IP address.
 
 The claim is signed with the device key. It holds these fields:
 
@@ -39,7 +44,7 @@ The claim is signed with the device key. It holds these fields:
 - whether the computer is a virtual machine, only if the manifest lists `virtualized` in `disclosed_metadata`
 - the last log checkpoint that the client verified, only if the manifest lists `log_checkpoint`
 - the hash of the VPN certificate request
-- one result for each control that the manifest lists
+- a result for each control (one security check) that the manifest lists, if the client has a value that the signed manifest allows. The client can leave a control out.
 
 A result is a word from a short list, a whole number, a time or nothing. [Controls by platform](controls.md) describes each control. For example, the browser check reads browser settings on your device, but the claim holds only `on`, `off`, `unknown` or `n/a`.
 
@@ -50,26 +55,76 @@ These values identify your device or you:
 - The device pseudonym. It is a hash of the device public key, and it stays the same while the device keeps that key.
 - The device public key and your owner public key.
 - The invitation code. The company can attach a note to the invitation, such as your name or your e-mail address. The gateway links that note to your device.
-- The VPN certificate. It carries the device pseudonym.
-- Your IP address, which every connection shows.
+- The VPN certificate. Its name (common name) is the hexadecimal part of the device pseudonym. It also holds the VPN public key.
+- Your IP address.
 
 ## What the gateway stores and can send on
 
-The company runs the gateway. The gateway software stores these records:
+The company runs the gateway. The gateway software stores these records.
 
-- Claims. It stores each claim of an enrolled device that it evaluates, with its signature, the device pseudonym, the verified trust level, and the hash and end time of the VPN certificate. It stores denied claims too. It does not store a claim that holds a field the manifest does not allow.
-- Device records: the pseudonym, your owner public key, your signatures, the state (pending, approved or revoked), the enrolment time, the time, result and reasons of the last claim, and the end of VPN access.
-- Failing and missing controls of a device, with the time the failure started.
-- Invitations: the note of the operator, the creation, expiry and use times, and the pseudonym of the device that used the invitation.
-- A transparency log that only grows. A device entry holds a salted hash of the pseudonym, not the pseudonym. Other entries hold manifest hashes and deletion counts. Outside witnesses get log checkpoints and proofs, not the entries.
+**Claims**
 
-The company can use [Microsoft Entra ID sign-in](entra.md). Then the gateway also stores your account ID, e-mail address and name with the invitation, uses your e-mail address as the invitation note, and writes your e-mail address and account ID to its server log. The sign-in page sets a cookie in your browser.
+- For an enrolled device whose claim reaches the storage step: the signed claim, the device pseudonym, the verified trust level, the time of receipt, the verdict (allowed or denied), the deletion deadline and the month of its encryption key. Denied claims can be among them.
+- For an issued VPN certificate: its fingerprint and end time.
+- The gateway does not store a claim that it refuses early, for example for a bad signature, or a claim that holds data the signed manifest does not allow. In the second case it records a general reason on the device record.
 
-The gateway uses your IP address to limit the number of requests. It keeps the address in memory and does not write it to its database or its log. Other equipment of the company, such as a proxy, can log it.
+**Device records**
 
-The company can turn on the [SIEM export](../README.md#siem-export). It is off by default. The gateway then sends events to a server or a file that the company chooses. A claim event holds the time, the device pseudonym, the invitation note, the manifest hash, the client version, the operating system, the trust levels, the verdict, the reasons and warnings, the end of access, and each control result with its status. Other events tell that a device was approved or revoked, stopped sending claims or sends them again.
+- The pseudonym, your owner public key, your signatures and the state (pending, approved or revoked).
+- The enrolment time, a link to the hash of the invitation code and a random value (salt) for the log.
+- The hash of the signed manifest, the hash of the enforced manifest and the deadline to accept it.
+- The time, result, reasons and warnings of the last claim, and the end of VPN access.
 
-The company's administrators can read the device records and the claims with the gateway commands and the `open-pact-admin` app. That app reaches the company gateway through `kubectl`.
+**Failing and missing controls**
+
+- The control and the manifest.
+- When the failure or the missing result started, and when the gateway last saw it missing.
+- The end of a grace period (time to fix the problem), and whether there was no result or a failing value.
+
+**Activity records**
+
+- The link to your invitation, the time of the last claim and whether the device has sent one.
+- The limit for inactivity, when the device was marked inactive and a counter of these changes.
+
+**Invitations and requests**
+
+- The note of the operator, the hash of the invitation code, the creation, expiry and use times, and the pseudonym of the device that used it.
+- One-time numbers that the gateway issued for requests. Each is valid for five minutes. The gateway removes it after use or after it expires.
+
+**Transparency log and manifest history**
+
+- The transparency log holds a salted hash of the pseudonym, not the pseudonym. An entry for an accepted manifest holds that value and the manifest hash. Other entries hold manifest hashes and deletion counts. Outside witnesses get checkpoints and proofs, not the entries.
+- Manifest versions: full text, hash, time, note of the administrator and whether the version is active.
+- Signatures of witnesses, with the checkpoint and the time of receipt.
+
+**Microsoft Entra ID sign-in**
+
+The company can use [Microsoft Entra ID sign-in](entra.md). Then:
+
+- Your browser connects to Microsoft, which is asked for your identity, profile and e-mail address. The gateway sets a cookie in your browser.
+- The gateway keeps the sign-in state, a one-time number, a verification value and the creation time. It removes them when Microsoft sends you back, or at a later sign-in once they are more than ten minutes old.
+- The gateway sends Microsoft the sign-in code, its own application credentials, its return address and the verification value, and gets an identity token. It can also fetch the public signing keys of Microsoft.
+- The gateway stores your account ID, e-mail address and name with the invitation, uses your e-mail address (at most 200 characters) as the invitation note, and writes your e-mail address and account ID to its server log.
+
+**IP address and server logs**
+
+The gateway uses the source address of the incoming connection to limit requests for one-time numbers, failed enrolments and Entra sign-ins. It keeps short-term counts in memory and groups ordinary IPv6 addresses by their network prefix. It does not write the address to its database or log. A proxy of the company can see and log your original address.
+
+Server logs include activity of the transparency log, details of sign-in problems and the expiry time of invitations. An error in sending an event to the SIEM (see below) after an automatic approval can include the device pseudonym. If the company turns on the log of slow requests, it records the route, method, status class and duration.
+
+**SIEM export**
+
+A SIEM is a system that collects security events. The company can turn on the [SIEM export](../README.md#siem-export). It is off by default. The gateway then writes events to a file or sends them over TLS to a syslog receiver (a log server) that the company chooses.
+
+| Event | What it holds |
+| --- | --- |
+| Claim | Time, device pseudonym, invitation note, manifest hash, client version, operating system, trust levels, verdict, reasons and warnings, end of access, each control result with its status, and grace deadlines, also for the minimum client version. |
+| Device approved or revoked | Device pseudonym, time, invitation note if there is one, and the position of the entry in the log. |
+| Device stopped sending claims or sends them again | Device pseudonym, time, invitation note if there is one, time of the last claim and a counter of these changes. |
+
+**Administrators**
+
+The administrators of the company can read the device records and the claims with the gateway commands and the `open-pact-admin` app. That app uses your `kubectl` credentials to contact the Kubernetes API (the management interface of the server cluster) of the selected cluster. It reads cluster and gateway information and runs gateway commands there. It can send invitation notes, device identifiers, claim filters, manifest text and change notes, and receive device and claim records.
 
 ## Other network connections
 
@@ -78,11 +133,12 @@ The client and the desktop apps also connect to these hosts. Your computer shows
 | Connection | What starts it | How to turn it off |
 | --- | --- | --- |
 | Update check: GitHub, for the latest release | `status --online` on an enrolled device. The desktop apps at start and every 24 hours, and from **Check for Updates**. The client app also each time it reads the status, for example every 15 minutes on the status screen. A Windows desktop app from Scoop reads the Scoop bucket on GitHub. | Set `OPEN_PACT_NO_UPDATE_CHECK=1` in the environment of the client or the app. |
-| Release notes and release page: GitHub | You select **What's new**. | Do not select it. |
-| Downloads: GitHub or your package manager | You select **Update** or **Install for the whole computer**, or you run an install or update command. | Do not start the update. |
-| VPN probe: the addresses in the schedule of the signed manifest | The scheduled job at each wake, `status --online` and the desktop app status. | `schedule off` stops the job. A status read still probes. |
-| `softwareupdate` on macOS, which asks Apple for pending updates | A check run, only if the manifest lists `antimalware_signature_age_days@2`. | It is part of that check. |
+| Release notes and release page: GitHub | You open the notes of an offered update, or follow the link to the release page. After an update, the app shows the notes that it includes. If it includes none, opening them opens the release page. | Do not open them. |
+| Downloads: GitHub or your package manager | An app update can download an installer script and release files, or run the package manager. The Windows instructions for the system client download release files and Cosign (a signature checker) when you run them. The page after an Entra sign-in can link to a download site that the company sets. | Do not start the update or the download. |
+| VPN probe: the addresses in the schedule of the signed manifest, to see whether the VPN is up. A host name can need a DNS lookup. With a server name, the client also sends that name and an HTTPS request. | The scheduled job at each wake, `status --online` and the desktop app status. | `schedule off` stops the job. A status read still probes. |
+| `softwareupdate` on macOS, which asks Apple for pending updates | A check run or `check --dry-run`, only if the manifest lists `antimalware_signature_age_days@2`. | It is part of that check. |
 | Microsoft Entra ID sign-in, in your browser | You open the `/join` link of the company. | Do not open the link. Ask the company for an invitation instead. |
+| Kubernetes API of the company, from the admin app | You use the admin app with a selected cluster. | Do not use the admin app. |
 
 The client and the apps send no telemetry to the project.
 
@@ -94,36 +150,36 @@ The project uses no subprocessors, because it processes no user data. The compan
 
 - The client uses TLS (`https://`) for the gateway. It accepts plain `http://` only for a gateway on the same computer, or with the development flag `--insecure-dev`.
 - The company signs the manifest. The device key signs each claim.
-- The device key is in the Secure Enclave on a Mac or in the TPM on Windows where that is available. Windows needs a join as administrator for that. In other cases, including Linux, the device key is a software key in a file.
-- The gateway encrypts stored claims with a key for each month. A key that the operator provides encrypts the month keys. The gateway does not encrypt device records and invitations in the same way.
+- The client reuses an existing device key. For a new key it normally uses the Secure Enclave on a Mac, or the TPM on Windows during a join as administrator. These are hardware key stores. Linux and `--software-key` use a key file. The client can also use a file when the hardware is not available. If a join plan calls for the TPM and the key cannot be made, that join stops.
+- The gateway encrypts each stored claim and its identifying data with a key for the month in which the claim is due for deletion. A key that the operator provides encrypts the month keys. The time of receipt, deletion deadline, key month and allowed or denied flag are not encrypted. Device records and invitations are not encrypted in this way.
 
 open-pact is a proof of concept, not for production. It has no attestation: the gateway cannot verify that a claim comes from an unchanged client or from a hardware key.
 
 ## Retention and deletion
 
-The manifest states how long the company keeps claims, in `claim_retention`. The gateway deletes each claim when this time ends. It runs the deletion every hour. It also deletes the key of a past month when no claim uses it.
+The manifest states how long the company keeps claims, in `claim_retention`. The gateway sets the deletion deadline of a claim when it receives it, from the signed manifest. A cleanup every hour deletes claims past their deadline. It also deletes claims older than a shorter period in the current manifest of the gateway, and the key of a past month when no claim uses it.
 
-The deletion of claims and month keys does not delete these:
+This cleanup does not delete these:
 
-- device records and failing control records
+- device records, activity records and records of failing and missing controls
 - invitations, with their notes and Entra ID data
-- transparency log entries and server logs
-- copies in a SIEM
-- backups made earlier. A backup that holds a month key still lets the company read those claims.
+- transparency log entries, manifest versions, witness signatures and server logs
+- SIEM files and copies in a SIEM
+- backups made earlier. A backup can still hold claims and their encrypted month keys. Reading them also needs the key of the operator.
 
 The gateway software has no command that deletes a device record or an invitation. A revoked device keeps its records. Ask the company how long it keeps them.
 
-A VPN certificate is not revoked. It ends on its own after 24 hours or less.
+Revoking a device stops new VPN certificates while it stays revoked. A certificate already issued can work until it expires, at most 24 hours after the gateway decided to issue it.
 
-Files on your device stay until you remove them. [`uninstall`](client.md#remove-open-pact) removes the scheduled job that runs as you, the device key and the client files. It does not remove the program, the settings file of the desktop apps or files that you added. An administrator removes a Windows SYSTEM job.
+Most client files stay until you remove them or run `uninstall`. The client replaces old job logs. The scheduled job can remove the VPN certificate and CA file after a control failure. [`uninstall`](client.md#remove-open-pact) removes the scheduled job that runs as you, the device key and the client files that it recognizes, including the claim log. It does not remove the program, the settings and backups of the desktop apps, or files that you added. An administrator removes a Windows SYSTEM job.
 
 ## Your choices
 
 - Read the manifest before you sign it. `join` shows it.
-- Run `open-pact-client check --dry-run` on a joined device to see a claim. It sends no claim.
-- Run `open-pact-client log show` to read what the client sent and what the gateway answered.
-- Run `open-pact-client schedule off` to stop automatic sending. If you later accept a manifest that has a schedule, sending turns on again.
-- Do not accept a changed manifest. The client then keeps to the controls of the manifest that you signed, and the gateway can deny access. Automatic sending continues until you turn it off.
+- Run `open-pact-client check --dry-run` on a joined device to preview a claim. It does not send the claim or make a signed request about your device. It still requests the manifest and log data from the gateway, and it can start `softwareupdate` (see [Other network connections](#other-network-connections)).
+- Run `open-pact-client log show` to read what the client recorded of its sends and the answers.
+- Run `open-pact-client schedule off` to stop automatic sending. If you later sign a new manifest that has a schedule, sending can turn on again, once your join is complete and the scheduled job is ready.
+- Do not accept a changed manifest. The client then keeps to the controls of the manifest that you signed, your automatic-sending setting stays as it was, and the gateway can deny claims or access.
 - Run `open-pact-client uninstall` to remove the client data. It does not tell the company.
 - Ask the company to revoke your device, or to answer a request about your data.
 

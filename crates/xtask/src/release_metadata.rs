@@ -358,7 +358,7 @@ PackageUrl: {repo_url}
 License: MIT
 ShortDescription: "Verifiable security checks for personally owned devices"
 Description: |-
-  The client checks the security settings that a company manifest lists. It sends signed claims to that company's gateway, and a compliant device gets a short-lived VPN client certificate.
+  The client checks the security settings that a company manifest lists and sends signed claims to that company's gateway. The gateway can issue a short-lived VPN client certificate when it accepts a claim.
   Status: proof of concept, not for production.
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
