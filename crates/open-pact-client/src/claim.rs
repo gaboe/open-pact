@@ -882,7 +882,7 @@ pub(crate) fn collect_results(
     run: checks::Run<'_>,
     home: Option<&Home>,
 ) -> checks::Found {
-    let found = checks::run_with_home(os, &manifest.body().controls, device_config, run, home);
+    let found = checks::run(os, &manifest.body().controls, device_config, run, home);
     let results = disclosable(manifest, os, found.results);
     let causes = found
         .causes

@@ -61,7 +61,7 @@ The client keeps its files in `~/.config/open-pact/`, or in the directory given 
 | `schedule.log` | scheduled job notices and output; the job keeps one old copy, `schedule.log.1`, when the log reaches 256 KiB |
 | `claim.lock` | lock that keeps `check`, `accept`, and the gateway part of the scheduled job from running at the same time |
 | `legacy-notice.json` | which surfaces already showed the notice about an ignored `open-pact.toml` |
-| `xprotect-update.json` | the scheduled job's clear answer from Apple about pending XProtect updates, for the same installed version and up to 6 hours |
+| `xprotect-update.json` | Apple's last clear answer about pending XProtect updates; the macOS job reuses it for up to 6 hours |
 
 On Unix, `vpn/current/` is a directory link. The two top-level links can straddle a replacement between two reads.
 
