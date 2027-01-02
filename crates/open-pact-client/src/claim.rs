@@ -192,6 +192,7 @@ pub(crate) async fn prepare(
     let (found, virtualized) = {
         let manifest = manifest.clone();
         let config = device_config;
+        let run_home = (!preview).then(|| home.clone());
         tokio::task::spawn_blocking(move || {
             let run = match surface {
                 device_config::Surface::Check => crate::checks::Run::Foreground,
@@ -199,7 +200,13 @@ pub(crate) async fn prepare(
                     web_protection: remembered.as_deref(),
                 },
             };
-            let found = crate::claim::collect_results(&manifest, os, config.as_ref(), run);
+            let found = crate::claim::collect_results(
+                &manifest,
+                os,
+                config.as_ref(),
+                run,
+                run_home.as_ref(),
+            );
             let virtualized =
                 crate::claim::disclosable_virtualized(&manifest, crate::claim::virtualized);
             (found, virtualized)
@@ -873,8 +880,9 @@ pub(crate) fn collect_results(
     os: Os,
     device_config: Option<&device_config::DeviceConfig>,
     run: checks::Run<'_>,
+    home: Option<&Home>,
 ) -> checks::Found {
-    let found = checks::run(os, &manifest.body().controls, device_config, run);
+    let found = checks::run_with_home(os, &manifest.body().controls, device_config, run, home);
     let results = disclosable(manifest, os, found.results);
     let causes = found
         .causes
