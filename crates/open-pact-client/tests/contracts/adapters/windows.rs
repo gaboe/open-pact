@@ -96,12 +96,11 @@ pub(crate) fn run(id: &str, case: &Case) -> ControlValue {
         return contract_patch_age(last, case.now());
     }
     CURRENT.with(|current| *current.borrow_mut() = Some((id.into(), case.name.clone())));
-    let check = crate::checks::legacy_registry(open_pact_core::Os::Windows)
-        .iter()
-        .find(|(name, _)| *name == id)
-        .unwrap()
-        .1;
-    let result = check();
+    let result = crate::checks::contracts::registry_value(
+        id,
+        open_pact_core::Os::Windows,
+        case.version.unwrap_or(1),
+    );
     CURRENT.with(|current| *current.borrow_mut() = None);
     result
 }
