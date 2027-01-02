@@ -604,17 +604,7 @@ const SLOW: &[&str] = &["antimalware_signature_age_days"];
 
 /// Runs the registered checks whose id is in `ids`, and no other. A cause stays only for a value
 /// that the control does not accept: a passing control has nothing to explain.
-#[cfg(test)]
 pub(crate) fn run(
-    os: Os,
-    controls: &[Control],
-    device_config: Option<&DeviceConfig>,
-    run: Run<'_>,
-) -> Found {
-    run_with_home(os, controls, device_config, run, None)
-}
-
-pub(crate) fn run_with_home(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
@@ -710,14 +700,14 @@ mod tests {
                 controls.push(control);
             }
         }
-        run(os, &controls, None, Run::Foreground).results
+        run(os, &controls, None, Run::Foreground, None).results
     }
 
     /// The values of a Windows run are read again by the next run in the same process.
     #[test]
     fn a_windows_run_reads_the_machine_again() {
         let before = windows::batch_address();
-        run(Os::Windows, &[], None, Run::Foreground);
+        run(Os::Windows, &[], None, Run::Foreground, None);
         assert_ne!(before, windows::batch_address());
     }
 
@@ -782,7 +772,7 @@ mod tests {
             .filter(|control| control.id == "firewall")
             .cloned()
             .collect::<Vec<_>>();
-        let ran = run(Os::Windows, &controls, None, Run::Foreground).results;
+        let ran = run(Os::Windows, &controls, None, Run::Foreground, None).results;
         assert_eq!(ran.into_keys().collect::<Vec<_>>(), ["firewall"]);
     }
 
@@ -792,7 +782,7 @@ mod tests {
             Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
         let mut control = manifest.body().controls[0].clone();
         control.id = "antimalware_signature_age_days".to_string();
-        let ran = run(Os::Linux, &[control], None, Run::Foreground).results;
+        let ran = run(Os::Linux, &[control], None, Run::Foreground, None).results;
         assert_eq!(
             ran.into_keys().collect::<Vec<_>>(),
             ["antimalware_signature_age_days"]
@@ -822,7 +812,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(
-                run(os, &controls, None, Run::Foreground).results,
+                run(os, &controls, None, Run::Foreground, None).results,
                 expected,
                 "{os}"
             );
@@ -842,7 +832,14 @@ mod tests {
         assert_eq!(control.check, "builtin:screen_lock@2");
         // Off its own OS every check reads unknown; the value is the same for both versions there.
         for os in Os::ALL {
-            let value = run(os, std::slice::from_ref(control), None, Run::Foreground).results;
+            let value = run(
+                os,
+                std::slice::from_ref(control),
+                None,
+                Run::Foreground,
+                None,
+            )
+            .results;
             assert!(value.contains_key("screen_lock"), "{os}");
         }
         assert_eq!(
@@ -902,6 +899,7 @@ mod tests {
                         std::slice::from_ref(&later),
                         None,
                         Run::Foreground,
+                        None,
                     )
                     .results
                 })
@@ -915,6 +913,7 @@ mod tests {
                     std::slice::from_ref(&first),
                     None,
                     Run::Foreground,
+                    None,
                 )
                 .results
             });
@@ -922,8 +921,22 @@ mod tests {
             // Off macOS both versions run the same check.
             for os in [Os::Linux, Os::Windows] {
                 assert_eq!(
-                    run(os, std::slice::from_ref(&first), None, Run::Foreground).results,
-                    run(os, std::slice::from_ref(&later), None, Run::Foreground).results,
+                    run(
+                        os,
+                        std::slice::from_ref(&first),
+                        None,
+                        Run::Foreground,
+                        None
+                    )
+                    .results,
+                    run(
+                        os,
+                        std::slice::from_ref(&later),
+                        None,
+                        Run::Foreground,
+                        None
+                    )
+                    .results,
                     "{id} {os}"
                 );
             }
@@ -969,6 +982,7 @@ mod tests {
                     std::slice::from_ref(control),
                     None,
                     Run::Foreground,
+                    None,
                 )
                 .results
             })
@@ -998,8 +1012,22 @@ mod tests {
         // Off macOS both versions run the same check.
         for os in [Os::Linux, Os::Windows] {
             assert_eq!(
-                run(os, std::slice::from_ref(&first), None, Run::Foreground).results,
-                run(os, std::slice::from_ref(&later), None, Run::Foreground).results,
+                run(
+                    os,
+                    std::slice::from_ref(&first),
+                    None,
+                    Run::Foreground,
+                    None
+                )
+                .results,
+                run(
+                    os,
+                    std::slice::from_ref(&later),
+                    None,
+                    Run::Foreground,
+                    None
+                )
+                .results,
                 "{os}"
             );
         }
@@ -1116,6 +1144,7 @@ mod tests {
                     std::slice::from_ref(&control),
                     None,
                     Run::Foreground,
+                    None,
                 )
             })
         };

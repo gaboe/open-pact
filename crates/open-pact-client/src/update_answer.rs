@@ -4,52 +4,65 @@
 //! check. It reuses a clear answer for the same XProtect version for up to 6 hours. A run that a
 //! person starts always asks, and its answer replaces the stored one.
 
-use crate::home::Home;
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-
 /// The file in the client home.
 pub(crate) const FILE: &str = "xprotect-update.json";
 
-/// How long the job reuses an answer.
-pub(crate) const MAX_AGE_SECONDS: i64 = 6 * 60 * 60;
-
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub(crate) enum Answer {
-    NonePending,
-    Pending { label: String },
-}
-
 #[cfg(any(target_os = "macos", test))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stored {
-    answer: Answer,
-    /// The installed XProtect version when Apple was asked.
-    version: String,
-    /// When the query started, in seconds since 1970.
-    asked_at: i64,
+mod cached {
+    use super::FILE;
+    use crate::home::Home;
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+
+    /// How long the job reuses an answer.
+    pub(crate) const MAX_AGE_SECONDS: i64 = 6 * 60 * 60;
+
+    #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields, rename_all = "snake_case")]
+    pub(crate) enum Answer {
+        NonePending,
+        Pending { label: String },
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stored {
+        answer: Answer,
+        /// The installed XProtect version when Apple was asked.
+        version: String,
+        /// When the query started, in seconds since 1970.
+        asked_at: i64,
+    }
+
+    /// Keeps Apple's answer in place of the previous one.
+    pub(crate) fn store(home: &Home, answer: Answer, version: &str, asked_at: i64) -> Result<()> {
+        let stored = Stored {
+            answer,
+            version: version.to_owned(),
+            asked_at,
+        };
+        home.write(FILE, &serde_json::to_vec_pretty(&stored)?)?;
+        Ok(())
+    }
+
+    /// The stored answer, when it is for `version`, younger than 6 hours and not from the future.
+    /// `None` in every other case, also when the file does not read.
+    pub(crate) fn recent(home: &Home, version: &str, now: i64) -> Option<Answer> {
+        let stored: Stored = home.read_json(FILE).ok()??;
+        let age = now.checked_sub(stored.asked_at)?;
+        (stored.version == version && (0..MAX_AGE_SECONDS).contains(&age)).then_some(stored.answer)
+    }
 }
 
-/// Keeps Apple's answer in place of the previous one.
-pub(crate) fn store(home: &Home, answer: &Answer, version: &str, asked_at: i64) -> Result<()> {
-    let stored = serde_json::json!({"answer": answer, "version": version, "asked_at": asked_at});
-    home.write(FILE, &serde_json::to_vec_pretty(&stored)?)?;
-    Ok(())
-}
-
-/// The stored answer, when it is for `version`, younger than 6 hours and not from the future.
-/// `None` in every other case, also when the file does not read.
-pub(crate) fn recent(home: &Home, version: &str, now: i64) -> Option<Answer> {
-    let stored: Stored = home.read_json(FILE).ok()??;
-    let age = now.checked_sub(stored.asked_at)?;
-    (stored.version == version && (0..MAX_AGE_SECONDS).contains(&age)).then_some(stored.answer)
-}
+#[cfg(test)]
+pub(crate) use cached::MAX_AGE_SECONDS;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use cached::{Answer, recent, store};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Home;
 
     fn home() -> (tempfile::TempDir, Home) {
         let dir = tempfile::tempdir().unwrap();
@@ -60,7 +73,7 @@ mod tests {
     #[test]
     fn reuses_only_a_recent_answer_for_the_same_version() {
         let (_dir, home) = home();
-        store(&home, &Answer::NonePending, "5367", 1_000).unwrap();
+        store(&home, Answer::NonePending, "5367", 1_000).unwrap();
         assert_eq!(recent(&home, "5367", 1_000), Some(Answer::NonePending));
         assert_eq!(
             recent(&home, "5367", 1_000 + MAX_AGE_SECONDS - 1),
@@ -90,7 +103,7 @@ mod tests {
     fn the_file_is_private_to_its_owner() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, home) = home();
-        store(&home, &Answer::NonePending, "5367", 1_000).unwrap();
+        store(&home, Answer::NonePending, "5367", 1_000).unwrap();
         let mode = std::fs::metadata(dir.path().join(FILE))
             .unwrap()
             .permissions()

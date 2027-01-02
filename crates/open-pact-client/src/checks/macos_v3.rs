@@ -411,17 +411,17 @@ fn antimalware_signature_age_days_v2_with(
         return installed;
     }
     let version = installed.causes.iter().find_map(|cause| match cause {
-        Cause::XProtectFrom { version, .. } => Some(version.as_str()),
+        Cause::XProtectFrom { version, .. } => Some(version.clone()),
         _ => None,
     });
     let cached = matches!(run, super::Run::Background { .. })
         .then(|| {
-            home.zip(version)
+            home.zip(version.as_deref())
                 .and_then(|(home, version)| crate::update_answer::recent(home, version, now))
         })
         .flatten();
     if let Some(answer) = cached {
-        return reading_for_answer(installed, answer);
+        return reading_for_answer(installed, &answer);
     }
     let asked_at = now;
     let listing = query();
@@ -429,24 +429,22 @@ fn antimalware_signature_age_days_v2_with(
         .as_ref()
         .map(|(stdout, stderr)| (stdout.as_str(), stderr.as_str()));
     let answer = streams.and_then(clear_update_answer);
-    if let (Some(home), Some(version), Some(answer)) = (home, version, answer.as_ref())
+    let reading = match answer.as_ref() {
+        Some(answer) => reading_for_answer(installed, answer),
+        None => installed,
+    };
+    if let (Some(home), Some(version), Some(answer)) = (home, version.as_deref(), answer)
         && let Err(error) = crate::update_answer::store(home, answer, version, asked_at)
     {
         eprintln!(
             "warning: could not keep the XProtect update answer for the scheduled job: {error:#}"
         );
     }
-    match answer {
-        Some(answer) => reading_for_answer(installed, answer),
-        None => Reading {
-            value: installed.value,
-            causes: installed.causes,
-        },
-    }
+    reading
 }
 
 /// Adds the pending XProtect label as the reason for the installed value.
-fn reading_for_answer(installed: Reading, answer: crate::update_answer::Answer) -> Reading {
+fn reading_for_answer(installed: Reading, answer: &crate::update_answer::Answer) -> Reading {
     match answer {
         crate::update_answer::Answer::NonePending => Reading {
             value: ControlValue::Integer(0),
@@ -457,7 +455,9 @@ fn reading_for_answer(installed: Reading, answer: crate::update_answer::Answer) 
             causes: installed
                 .causes
                 .into_iter()
-                .chain(std::iter::once(Cause::XProtectPending { label }))
+                .chain(std::iter::once(Cause::XProtectPending {
+                    label: label.clone(),
+                }))
                 .collect(),
         },
     }
@@ -512,18 +512,6 @@ fn pending_xprotect(stdout: &str) -> Option<String> {
 }
 
 const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
-
-/// Returns 0 only for a clear absence of XProtect updates; otherwise the installed value.
-#[cfg(test)]
-fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
-    if !matches!(installed, ControlValue::Integer(_)) {
-        return "unknown".into();
-    }
-    match streams.and_then(clear_update_answer) {
-        Some(crate::update_answer::Answer::NonePending) => ControlValue::Integer(0),
-        Some(crate::update_answer::Answer::Pending { .. }) | None => installed,
-    }
-}
 
 /// The install age of the installed XProtect data, with its version and install day as the cause.
 fn parse_signature_reading(history: &str, installed_version: &str, now: OffsetDateTime) -> Reading {
@@ -949,6 +937,23 @@ mod tests {
     const HEAD: &str = "Software Update Tool\n\nFinding available software\n";
     const NONE: &str = "No new software available.\n";
 
+    fn run_listing(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
+        antimalware_signature_age_days_v2_with(
+            Reading {
+                value: installed,
+                causes: vec![Cause::XProtectFrom {
+                    version: "5367".into(),
+                    date: "2026-12-01".into(),
+                }],
+            },
+            None,
+            crate::checks::Run::Foreground,
+            1_000,
+            || streams.map(|(out, err)| (out.to_owned(), err.to_owned())),
+        )
+        .value
+    }
+
     #[test]
     fn behind_apple_is_zero_only_when_the_catalog_clearly_has_no_pending_xprotect_update() {
         let other = "Software Update found the following new or updated software:\n* Label: macOSSonomaUpdate-14.6\n\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 1234MiB, Recommended: YES, \n";
@@ -957,46 +962,71 @@ mod tests {
         let installed = ControlValue::Integer(11);
         let zero = ControlValue::Integer(0);
         let same = installed.clone();
-        let run = |out: &str, err: &str| behind_apple(Some((out, err)), installed.clone());
-        assert_eq!(run(HEAD, NONE), zero);
-        assert_eq!(run("", NONE), zero);
-        assert_eq!(run(&format!("{HEAD}{other}"), ""), zero);
-        assert_eq!(run(&format!("{HEAD}{xprotect}"), ""), same);
-        assert_eq!(run(lower, ""), same);
-        assert_eq!(run(lower, NONE), same);
-        assert_eq!(run(&format!("{HEAD}{other}"), NONE), same);
-        assert_eq!(run(HEAD, ""), same);
-        assert_eq!(run("", ""), same);
+        assert_eq!(run_listing(Some((HEAD, NONE)), installed.clone()), zero);
+        assert_eq!(run_listing(Some(("", NONE)), installed.clone()), zero);
+        assert_eq!(
+            run_listing(Some((&format!("{HEAD}{other}"), "")), installed.clone()),
+            zero
+        );
+        assert_eq!(
+            run_listing(Some((&format!("{HEAD}{xprotect}"), "")), installed.clone()),
+            same
+        );
+        assert_eq!(run_listing(Some((lower, "")), installed.clone()), same);
+        assert_eq!(run_listing(Some((lower, NONE)), installed.clone()), same);
+        assert_eq!(
+            run_listing(Some((&format!("{HEAD}{other}"), NONE)), installed.clone()),
+            same
+        );
+        assert_eq!(run_listing(Some((HEAD, "")), installed.clone()), same);
+        assert_eq!(run_listing(Some(("", "")), installed), same);
     }
 
     #[test]
     fn behind_apple_reads_any_unknown_line_on_either_stream_as_no_answer() {
         let same = ControlValue::Integer(11);
-        let run = |out: &str, err: &str| behind_apple(Some((out, err)), same.clone());
-        assert_eq!(run(&format!("{HEAD}surprise\n"), NONE), same);
-        assert_eq!(run(HEAD, &format!("{NONE}surprise\n")), same);
-        assert_eq!(run("* Label:   \n", NONE), same);
         assert_eq!(
-            run(
-                "* Label: macOSUpdate\n",
-                "Error: the catalog is unavailable\n"
+            run_listing(Some((&format!("{HEAD}surprise\n"), NONE)), same.clone()),
+            same
+        );
+        assert_eq!(
+            run_listing(Some((HEAD, &format!("{NONE}surprise\n"))), same.clone()),
+            same
+        );
+        assert_eq!(
+            run_listing(Some(("* Label:   \n", NONE)), same.clone()),
+            same
+        );
+        assert_eq!(
+            run_listing(
+                Some((
+                    "* Label: macOSUpdate\n",
+                    "Error: the catalog is unavailable\n"
+                )),
+                same.clone()
             ),
             same
         );
         assert_eq!(
-            run(
-                HEAD,
-                "Error: expected No new software available. but it failed\n"
+            run_listing(
+                Some((
+                    HEAD,
+                    "Error: expected No new software available. but it failed\n"
+                )),
+                same.clone()
             ),
             same
         );
-        assert_eq!(run("No new software available.\n", ""), same);
+        assert_eq!(
+            run_listing(Some(("No new software available.\n", "")), same),
+            ControlValue::Integer(11)
+        );
     }
 
     #[test]
     fn behind_apple_keeps_the_version_one_value_when_the_query_fails() {
         assert_eq!(
-            behind_apple(None, ControlValue::Integer(11)),
+            run_listing(None, ControlValue::Integer(11)),
             ControlValue::Integer(11)
         );
     }
@@ -1004,16 +1034,16 @@ mod tests {
     #[test]
     fn behind_apple_is_unknown_whenever_the_installed_age_is_unknown() {
         let unknown = ControlValue::Text("unknown".into());
-        assert_eq!(behind_apple(Some((HEAD, NONE)), unknown.clone()), unknown);
+        assert_eq!(run_listing(Some((HEAD, NONE)), unknown.clone()), unknown);
         assert_eq!(
-            behind_apple(Some(("* Label: XProtectX\n", "")), unknown.clone()),
+            run_listing(Some(("* Label: XProtectX\n", "")), unknown.clone()),
             unknown
         );
         assert_eq!(
-            behind_apple(Some(("* Label: macOSUpdate\n", "")), unknown.clone()),
+            run_listing(Some(("* Label: macOSUpdate\n", "")), unknown.clone()),
             unknown
         );
-        assert_eq!(behind_apple(None, unknown.clone()), unknown);
+        assert_eq!(run_listing(None, unknown.clone()), unknown);
     }
 
     #[test]
@@ -1032,7 +1062,7 @@ mod tests {
             &["-c", script],
             Duration::from_millis(1200),
         );
-        behind_apple(
+        run_listing(
             listing
                 .as_ref()
                 .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str())),
@@ -2102,7 +2132,7 @@ mod cause_fixture_tests {
         let home = crate::home::Home(dir.path().to_path_buf());
         crate::update_answer::store(
             &home,
-            &crate::update_answer::Answer::NonePending,
+            crate::update_answer::Answer::NonePending,
             "5367",
             1_000,
         )
@@ -2147,7 +2177,7 @@ mod cause_fixture_tests {
         let home = crate::home::Home(dir.path().to_path_buf());
         crate::update_answer::store(
             &home,
-            &crate::update_answer::Answer::NonePending,
+            crate::update_answer::Answer::NonePending,
             "5367",
             1_000 - crate::update_answer::MAX_AGE_SECONDS,
         )
