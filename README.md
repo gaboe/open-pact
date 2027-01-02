@@ -54,6 +54,7 @@ The client keeps its files in `~/.config/open-pact/`, or in the directory given 
 | `company-key.txt`, `log-key.txt` | the company key fingerprint and the log key, pinned from the invitation at `join` |
 | `log-checkpoint.txt` | the last verified, gateway-signed log checkpoint |
 | `claims.jsonl` | claim requests and full responses that the client recorded, byte for byte |
+| `xprotect-update.json` | Apple's last clear answer about pending XProtect updates; the macOS job reuses it for up to 6 hours |
 | `device.json` | your automatic sending choices and join progress |
 | `report-state.json` | scheduled job state and last check results, even when the job sent no claim |
 | `schedule-applied.json` | settings applied to the scheduled job |
@@ -61,7 +62,6 @@ The client keeps its files in `~/.config/open-pact/`, or in the directory given 
 | `schedule.log` | scheduled job notices and output; the job keeps one old copy, `schedule.log.1`, when the log reaches 256 KiB |
 | `claim.lock` | lock that keeps `check`, `accept`, and the gateway part of the scheduled job from running at the same time |
 | `legacy-notice.json` | which surfaces already showed the notice about an ignored `open-pact.toml` |
-| `xprotect-update.json` | Apple's last clear answer about pending XProtect updates; the macOS job reuses it for up to 6 hours |
 
 On Unix, `vpn/current/` is a directory link. The two top-level links can straddle a replacement between two reads.
 
@@ -559,7 +559,7 @@ A private address such as `10.0.0.1:443` can also exist on other networks, such 
 
 The OS wakes the job every minute (launchd `StartInterval` 60, a systemd timer of one minute, Task Scheduler every minute). A wake costs one process start and one probe for each entry of `probes`, all at once; the device counts as on the VPN when any one of them answers. It first decides, from the saved state and the clock, whether anything is due, and when nothing is due it exits at once: no check, no gateway request.
 
-On the VPN the job checks every `check` period (at least five minutes on Windows) and on the first wake after the VPN connects. It sends at once on a connect, at once when a required control changes from compliant to non-compliant or passes again after it failed in the last claim, and at least every `interval`. A connect claim goes at most once every five minutes: when the gateway answered a claim less than five minutes ago, a VPN that flaps does not send again. Off the VPN the job runs no check and sends nothing, except under `[schedule.always]`, which checks every five minutes and sends every its `interval`. A claim that is due always runs fresh checks first. The flat 0.7 form keeps its interval gating (it sends when the last answered attempt is older than `interval`, also at a connect), and checks every five minutes while it may send.
+On the VPN the job checks every `check` period (at least five minutes on Windows) and on the first wake after the VPN connects. It sends at once on a connect, at once when a required control changes from compliant to non-compliant or passes again after it failed in the last claim, and at least every `interval`. A connect claim goes at most once every five minutes: when the gateway answered a claim less than five minutes ago, a VPN that flaps does not send again. Off the VPN the job runs no check and sends nothing, except under `[schedule.always]`, which checks every five minutes and sends every its `interval`. A claim that is due runs the checks first. On macOS the job can reuse Apple's answer about XProtect updates for up to 6 hours. The flat 0.7 form keeps its interval gating (it sends when the last answered attempt is older than `interval`, also at a connect), and checks every five minutes while it may send.
 
 The probe is a TCP connection with a two-second timeout that includes name resolution. With `name`, it tries the TLS probe instead. Use brackets around IPv6 addresses. A successful connection records connectivity for this check. The job probes again at the start of the send, before any gateway request (the manifest, the log, a nonce), and once more before the POST of the claim. It sends nothing more when no probe answers, so a device that left the VPN sends nothing, not even a log request. DNS runs in a child process that the parent kills at the deadline: two seconds for TCP, five seconds with `vpn_probe_name`. A disconnect and reconnect entirely between two probes is not observed. A send that gets no answer from the gateway (a network error) retries on the next run. If the clock moves behind the last answer time, the next connected run retries and resets that time. Without a VPN table the job does not probe and sends when `interval` has passed since the last answered attempt.
 

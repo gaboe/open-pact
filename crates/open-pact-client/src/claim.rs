@@ -192,7 +192,7 @@ pub(crate) async fn prepare(
     let (found, virtualized) = {
         let manifest = manifest.clone();
         let config = device_config;
-        let run_home = (!preview).then(|| home.clone());
+        let run_home = home_for_checks(home, preview);
         tokio::task::spawn_blocking(move || {
             let run = match surface {
                 device_config::Surface::Check => crate::checks::Run::Foreground,
@@ -230,6 +230,10 @@ pub(crate) async fn prepare(
         surface,
         measured_at,
     })
+}
+
+fn home_for_checks(home: &Home, preview: bool) -> Option<Home> {
+    (!preview).then(|| home.clone())
 }
 
 /// What the scheduled job reports for `web_protection` where macOS blocks its own read: the value
@@ -1031,6 +1035,18 @@ mod tests {
     use super::*;
     use crate::fake_gateway::DEMO_MANIFEST;
     use open_pact_core::{LogHash, PublicKey, dev_key};
+
+    #[test]
+    fn preview_checks_have_no_home_and_other_runs_keep_home() {
+        let home = Home(std::path::PathBuf::from("client-home"));
+        assert!(home_for_checks(&home, true).is_none());
+        assert_eq!(
+            home_for_checks(&home, false)
+                .as_ref()
+                .map(|run_home| &run_home.0),
+            Some(&home.0)
+        );
+    }
 
     #[tokio::test]
     async fn a_second_holder_cannot_take_the_lock() {

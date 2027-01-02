@@ -238,7 +238,8 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
             install age. An unclear or failed query, or output still open after a short grace, gives \
             the version 1 value. The scheduled job reuses a clear answer for the same XProtect \
             version for up to 6 hours, so it can notice a new XProtect update up to 6 hours later. \
-            A check that a person starts always asks Apple. On Windows and Linux the result is the same as version 1.",
+            A check that a person starts always asks Apple. On Windows and Linux the result is the \
+            same as version 1.",
     ),
     (
         "antimalware_full_scan_age_days",
