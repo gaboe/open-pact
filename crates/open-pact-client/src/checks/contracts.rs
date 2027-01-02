@@ -174,13 +174,7 @@ fn adapter_for(id: &str, os: Os) -> Adapter {
         .iter()
         .find(|(registered, _)| *registered == id)
         .unwrap_or_else(|| panic!("unregistered contract {id}"));
-    if let Some(check) = legacy_registry(os)
-        .iter()
-        .find(|(registered, _)| *registered == id)
-        .map(|(_, check)| *check)
-        && (std::ptr::fn_addr_eq(check, common::unknown as fn() -> ControlValue)
-            || std::ptr::fn_addr_eq(check, common::not_applicable as fn() -> ControlValue))
-    {
+    if registry_constant(id, os) {
         return Adapter::Registry;
     }
 
@@ -213,6 +207,42 @@ fn adapter_for(id: &str, os: Os) -> Adapter {
     }
 }
 
+fn registry_constant(id: &str, os: Os) -> bool {
+    registry(os).not_applicable.contains(&id)
+        || matches!(
+            (os, id),
+            (Os::Macos, "password_set" | "secure_boot")
+                | (
+                    Os::Linux,
+                    "antimalware_realtime"
+                        | "antimalware_active_threats"
+                        | "password_set"
+                        | "antimalware_full_scan_age_days"
+                )
+                | (Os::Windows, "password_set")
+        )
+}
+
+pub(crate) fn registry_value(id: &str, os: Os, version: u32) -> ControlValue {
+    let manifest = Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
+    let mut control = manifest.body().controls[0].clone();
+    control.id = id.into();
+    control.check = format!("builtin:{id}@{version}");
+    let check = registry(os)
+        .checks
+        .iter()
+        .find(|(registered, _)| *registered == id)
+        .unwrap_or_else(|| panic!("unregistered contract {id}"))
+        .1;
+    check(&CheckInput {
+        control: &control,
+        device_config: None,
+        home: None,
+        run: Run::Foreground,
+    })
+    .value
+}
+
 /// The macOS values that read the unified log or the XProtect Remediator only from version 2 on.
 /// Version 1 is `n/a`, which the registry gives.
 fn macos_second_version(id: &str, case: &Case) -> bool {
@@ -235,19 +265,7 @@ fn run_case(id: &str, case: &Case) -> ControlValue {
         return macos_v3::contract_adapter::run(id, case);
     }
     match adapter_for(id, case.os) {
-        Adapter::Registry => {
-            let check = legacy_registry(case.os)
-                .iter()
-                .find(|(registered, _)| *registered == id)
-                .unwrap()
-                .1;
-            assert!(
-                std::ptr::fn_addr_eq(check, common::unknown as fn() -> ControlValue)
-                    || std::ptr::fn_addr_eq(check, common::not_applicable as fn() -> ControlValue,),
-                "registry adapter only runs platform constants"
-            );
-            check()
-        }
+        Adapter::Registry => registry_value(id, case.os, case.version.unwrap_or(1)),
         Adapter::Windows => windows::contract_adapter::run(id, case),
         Adapter::Macos => macos::contract_adapter::run(id, case),
         Adapter::MacosV3 => macos_v3::contract_adapter::run(id, case),

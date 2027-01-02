@@ -76,13 +76,22 @@ async fn check_dry_run_shows_the_claim_check_sends_and_changes_nothing() {
             serde_json::from_str::<Value>(&sent).unwrap(),
             preview.unwrap(),
         );
-        let claim = sent_claim(&sent);
-        assert!(!claim["results"].as_object().unwrap().is_empty());
+        let mut claim = sent_claim(&sent);
+        let mut previewed = previewed_claim(&preview);
+        // Each run reads the machine again, so a value can differ. The controls are the same.
+        let [sent_ids, previewed_ids] = [&mut claim, &mut previewed].map(|claim| {
+            let Value::Object(results) = claim["results"].take() else {
+                panic!("the claim has no results")
+            };
+            results.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        });
+        assert!(!sent_ids.is_empty());
+        assert_eq!(previewed_ids, sent_ids);
         assert!(
             claim["log_checkpoint"].is_object(),
             "the comparison covers the log checkpoint"
         );
-        assert_eq!(previewed_claim(&preview), claim);
+        assert_eq!(previewed, claim);
         assert_eq!(preview.get("manifest_toml"), sent.get("manifest_toml"));
         assert_eq!(preview.get("manifest_toml").is_some(), manifest_changed);
         assert!(preview.get("jws").is_none());

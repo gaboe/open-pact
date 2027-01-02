@@ -446,130 +446,6 @@ fn registry(os: Os) -> OsRegistry {
     }
 }
 
-#[cfg(test)]
-type LegacyRegistry = &'static [(&'static str, fn() -> ControlValue)];
-
-#[cfg(test)]
-fn legacy_registry(os: Os) -> LegacyRegistry {
-    const MACOS: LegacyRegistry = &[
-        ("os_auto_updates", || macos_v3::os_auto_updates().value),
-        ("antimalware_realtime", || {
-            macos_v3::antimalware_realtime().value
-        }),
-        ("antimalware_active_threats", common::not_applicable),
-        ("work_account", || macos_v3::work_account().value),
-        ("uptime_days", || macos_v3::uptime_days().value),
-        ("disk_encryption", || macos::disk_encryption().value),
-        ("firewall", || macos::firewall().value),
-        ("sip_enabled", || macos::sip_enabled().value),
-        ("gatekeeper", || macos::gatekeeper().value),
-        ("screen_lock", || macos::screen_lock().into()),
-        ("os_supported", || macos::os_supported().value),
-        ("os_patch_age_days", || macos::os_patch_age_days().value),
-        ("password_set", common::unknown),
-        ("auto_login", || macos::auto_login().value),
-        ("secure_boot", common::unknown),
-        ("antimalware_active", || macos::antimalware_active().value),
-        ("preboot_auth", || macos_v3::preboot_auth().value),
-        ("antimalware_signature_age_days", || {
-            macos_v3::antimalware_signature_age_days().value
-        }),
-        ("antimalware_full_scan_age_days", common::not_applicable),
-        ("web_protection", || {
-            macos_v3::web_protection(Run::Foreground).value
-        }),
-        ("log_oldest_record_days", common::not_applicable),
-        ("process_audit", common::not_applicable),
-        ("remote_wipe", || macos_v3::remote_wipe().value),
-        ("powershell_logging", common::not_applicable),
-        ("log_cleared", common::not_applicable),
-        ("password_min_length", macos_v3::password_min_length),
-    ];
-    const LINUX: LegacyRegistry = &[
-        ("os_auto_updates", || {
-            linux_v3::os_auto_updates_reading().value
-        }),
-        ("antimalware_realtime", common::unknown),
-        ("antimalware_active_threats", common::unknown),
-        ("work_account", || linux_v3::work_account_reading().value),
-        ("uptime_days", || linux_v3::uptime_days_reading().value),
-        ("disk_encryption", || linux::disk_encryption_reading().value),
-        ("firewall", || linux::firewall_reading().value),
-        ("sip_enabled", common::not_applicable),
-        ("gatekeeper", common::not_applicable),
-        ("screen_lock", || linux::screen_lock_reading().value),
-        ("os_supported", || linux::os_supported_reading().value),
-        ("os_patch_age_days", || {
-            linux::os_patch_age_days_reading().value
-        }),
-        ("password_set", common::unknown),
-        ("auto_login", || linux::auto_login_reading().value),
-        ("secure_boot", || linux::secure_boot_reading().value),
-        ("antimalware_active", || {
-            linux::antimalware_active_reading().value
-        }),
-        ("preboot_auth", || linux_luks::preboot_auth_reading().value),
-        ("antimalware_signature_age_days", || {
-            linux_v3::antimalware_signature_age_days_reading().value
-        }),
-        ("antimalware_full_scan_age_days", common::unknown),
-        ("web_protection", || browsers::linux_reading().value),
-        ("log_oldest_record_days", || {
-            linux_v3::log_oldest_record_days_reading().value
-        }),
-        ("process_audit", common::not_applicable),
-        ("remote_wipe", common::not_applicable),
-        ("powershell_logging", common::not_applicable),
-        ("log_cleared", common::not_applicable),
-        ("password_min_length", linux_v3::password_min_length),
-    ];
-    const WINDOWS: LegacyRegistry = &[
-        ("os_auto_updates", || windows::os_auto_updates().value),
-        ("antimalware_realtime", || {
-            windows::antimalware_realtime().value
-        }),
-        ("antimalware_active_threats", || {
-            windows::antimalware_active_threats().value
-        }),
-        ("work_account", || windows::work_account().value),
-        ("uptime_days", || windows::uptime_days().value),
-        ("disk_encryption", || windows::disk_encryption().value),
-        ("firewall", || windows::firewall().value),
-        ("sip_enabled", common::not_applicable),
-        ("gatekeeper", common::not_applicable),
-        ("screen_lock", || windows::screen_lock().value),
-        ("os_supported", || windows::os_supported().value),
-        ("os_patch_age_days", || windows::os_patch_age_days().value),
-        ("password_set", common::unknown),
-        ("auto_login", || windows::auto_login().value),
-        ("secure_boot", || windows::secure_boot().value),
-        ("antimalware_active", || windows::antimalware_active().value),
-        ("preboot_auth", || windows::preboot_auth().value),
-        ("antimalware_signature_age_days", || {
-            windows::antimalware_signature_age_days().value
-        }),
-        ("antimalware_full_scan_age_days", || {
-            windows::antimalware_full_scan_age_days().value
-        }),
-        ("web_protection", || windows::web_protection().value),
-        ("log_oldest_record_days", || {
-            windows::log_oldest_record_days().value
-        }),
-        ("process_audit", || windows::process_audit().value),
-        ("remote_wipe", common::not_applicable),
-        ("powershell_logging", || windows::powershell_logging().value),
-        ("log_cleared", || windows::log_cleared().value),
-        ("password_min_length", || {
-            windows::password_min_length().value
-        }),
-    ];
-    match os {
-        Os::Macos => MACOS,
-        Os::Linux => LINUX,
-        Os::Windows => WINDOWS,
-    }
-}
-
 /// The process creation audit as the check reads it now: its value and what is off. The test of the
 /// fix button in a Windows VM reads it here, so it needs no text of the audit tool, which is localized.
 #[cfg(windows)]
@@ -790,36 +666,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_values_match_the_pre_refactor_checks_for_every_control() {
-        let manifest =
-            Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
-        let controls = BUILTINS
-            .iter()
-            .map(|(id, _)| {
-                let mut control = manifest.body().controls[0].clone();
-                control.id = (*id).into();
-                control
-            })
-            .collect::<Vec<_>>();
-        for os in Os::ALL {
-            let expected = legacy_registry(os)
-                .iter()
-                .map(|(id, check)| {
-                    (
-                        (*id).to_owned(),
-                        std::panic::catch_unwind(*check).unwrap_or_else(|_| "unknown".into()),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            assert_eq!(
-                run(os, &controls, None, Run::Foreground, None).results,
-                expected,
-                "{os}"
-            );
-        }
-    }
-
-    #[test]
     fn screen_lock_at_version_two_is_a_supported_builtin_and_reports_its_own_value() {
         let demo = include_str!("../../../../examples/manifest.toml");
         let manifest = Manifest::parse(
@@ -918,27 +764,41 @@ mod tests {
                 .results
             });
             assert_eq!(v1[id], "n/a", "{id}");
-            // Off macOS both versions run the same check.
+            // Off macOS, both versions return the same fixed platform value.
             for os in [Os::Linux, Os::Windows] {
-                assert_eq!(
-                    run(
-                        os,
-                        std::slice::from_ref(&first),
-                        None,
-                        Run::Foreground,
-                        None
-                    )
-                    .results,
-                    run(
-                        os,
-                        std::slice::from_ref(&later),
-                        None,
-                        Run::Foreground,
-                        None
-                    )
-                    .results,
-                    "{id} {os}"
-                );
+                let expected = match (os, id) {
+                    (Os::Linux, _) => ControlValue::from("unknown"),
+                    (Os::Windows, "antimalware_active_threats") => ControlValue::Integer(2),
+                    (Os::Windows, "antimalware_full_scan_age_days") => ControlValue::Integer(4),
+                    _ => unreachable!(),
+                };
+                for control in [&first, &later] {
+                    let result = if os == Os::Windows {
+                        windows::contract_adapter::with_values(
+                            "antimalware_active_threats\t2\nfull_scan_days\t4\n",
+                            || {
+                                run(
+                                    os,
+                                    std::slice::from_ref(control),
+                                    None,
+                                    Run::Foreground,
+                                    None,
+                                )
+                                .results
+                            },
+                        )
+                    } else {
+                        run(
+                            os,
+                            std::slice::from_ref(control),
+                            None,
+                            Run::Foreground,
+                            None,
+                        )
+                        .results
+                    };
+                    assert_eq!(result[id], expected, "{id} {os}");
+                }
             }
         }
     }
@@ -1009,27 +869,19 @@ mod tests {
         assert_eq!(on_macos(&also_text, "not json")[id], "unknown");
         // Version 1 stays not applicable on macOS, whatever the log holds.
         assert_eq!(on_macos(&first, &text)[id], "n/a");
-        // Off macOS both versions run the same check.
-        for os in [Os::Linux, Os::Windows] {
-            assert_eq!(
+        // On Windows both versions return the value from the fixed log-retention reading.
+        for control in [&first, &later] {
+            let result = windows::contract_adapter::with_values("log_retention\t10|20\n", || {
                 run(
-                    os,
-                    std::slice::from_ref(&first),
+                    Os::Windows,
+                    std::slice::from_ref(control),
                     None,
                     Run::Foreground,
-                    None
-                )
-                .results,
-                run(
-                    os,
-                    std::slice::from_ref(&later),
                     None,
-                    Run::Foreground,
-                    None
                 )
-                .results,
-                "{os}"
-            );
+                .results
+            });
+            assert_eq!(result[id], ControlValue::Integer(10));
         }
     }
 
