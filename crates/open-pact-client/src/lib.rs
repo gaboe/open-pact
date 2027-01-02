@@ -90,6 +90,7 @@ mod tray;
 mod ui;
 mod uninstall;
 mod update;
+mod update_answer;
 mod vpn;
 mod vpn_names;
 

@@ -141,6 +141,7 @@ pub(crate) enum Run<'a> {
 pub(crate) struct CheckInput<'a> {
     pub(crate) control: &'a Control,
     pub(crate) device_config: Option<&'a DeviceConfig>,
+    pub(crate) home: Option<&'a crate::home::Home>,
     pub(crate) run: Run<'a>,
 }
 
@@ -257,7 +258,7 @@ const MACOS: Registry = &[
     (
         "antimalware_signature_age_days",
         |input| match check_version(input, "antimalware_signature_age_days") {
-            2 => macos_v3::antimalware_signature_age_days_v2(),
+            2 => macos_v3::antimalware_signature_age_days_v2(input),
             _ => macos_v3::antimalware_signature_age_days(),
         },
     ),
@@ -601,11 +602,22 @@ const SLOW: &[&str] = &["antimalware_signature_age_days"];
 
 /// Runs the registered checks whose id is in `ids`, and no other. A cause stays only for a value
 /// that the control does not accept: a passing control has nothing to explain.
+#[cfg(test)]
 pub(crate) fn run(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
     run: Run<'_>,
+) -> Found {
+    run_with_home(os, controls, device_config, run, None)
+}
+
+pub(crate) fn run_with_home(
+    os: Os,
+    controls: &[Control],
+    device_config: Option<&DeviceConfig>,
+    run: Run<'_>,
+    home: Option<&crate::home::Home>,
 ) -> Found {
     // The checks do not depend on each other and some wait for a system tool for seconds. A slow
     // one starts first, on a thread of its own, and the others run beside it, so the run takes
@@ -630,6 +642,7 @@ pub(crate) fn run(
             let input = CheckInput {
                 control,
                 device_config,
+                home,
                 run,
             };
             let one = move || {
@@ -835,7 +848,7 @@ mod tests {
                 &CheckInput {
                     control,
                     device_config: None,
-
+                    home: None,
                     run: Run::Foreground,
                 },
                 "screen_lock"
@@ -1004,7 +1017,7 @@ mod tests {
             declares_since_install(&CheckInput {
                 control,
                 device_config,
-
+                home: None,
                 run: Run::Foreground,
             })
         };

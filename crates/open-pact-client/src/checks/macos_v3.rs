@@ -379,25 +379,63 @@ const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
 const SOFTWAREUPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_NEW_SOFTWARE: &str = "No new software available.";
 
-/// Version 2 is 0 only when `softwareupdate --list --include-config-data` clearly says that no
-/// XProtect update is pending. With an XProtect update pending it is the version 1 value, the age of
-/// the install. An unclear or failed query, or output still open after the short grace, gives the
-/// version 1 value too. It is unknown when version 1 is unknown.
-pub fn antimalware_signature_age_days_v2() -> Reading {
+pub(super) fn antimalware_signature_age_days_v2(input: &super::CheckInput<'_>) -> Reading {
     let installed = antimalware_signature_age_days();
-    let listing = super::exec::run_status_strict(
-        SOFTWAREUPDATE,
-        &["--list", "--include-config-data"],
-        SOFTWAREUPDATE_TIMEOUT,
-    );
+    let background = matches!(input.run, super::Run::Background { .. });
+    antimalware_signature_age_days_v2_with(
+        installed,
+        input.home,
+        background,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+        || {
+            super::exec::run_status_strict(
+                SOFTWAREUPDATE,
+                &["--list", "--include-config-data"],
+                SOFTWAREUPDATE_TIMEOUT,
+            )
+            .map(|ran| (ran.stdout, ran.stderr))
+        },
+    )
+}
+
+fn antimalware_signature_age_days_v2_with(
+    installed: Reading,
+    home: Option<&crate::home::Home>,
+    background: bool,
+    now: i64,
+    mut query: impl FnMut() -> Option<(String, String)>,
+) -> Reading {
+    if !matches!(installed.value, ControlValue::Integer(_)) {
+        return installed;
+    }
+    let version = installed.causes.iter().find_map(|cause| match cause {
+        Cause::XProtectFrom { version, .. } => Some(version.as_str()),
+        _ => None,
+    });
+    let cached = background
+        .then(|| {
+            home.zip(version)
+                .and_then(|(home, version)| crate::update_answer::recent(home, version, now))
+        })
+        .flatten();
+    if let Some(answer) = cached {
+        return reading_for_answer(installed, answer);
+    }
+    let asked_at = now;
+    let listing = query();
     let streams = listing
         .as_ref()
-        .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str()));
+        .map(|(stdout, stderr)| (stdout.as_str(), stderr.as_str()));
     let value = behind_apple(streams, installed.value.clone());
-    // A pending XProtect update is the reason that the value is the install age, so it is the cause.
     let pending = streams
         .and_then(|(stdout, _)| pending_xprotect(stdout))
         .filter(|_| matches!(value, ControlValue::Integer(_)));
+    if let (Some(home), Some(version), Some(answer)) =
+        (home, version, streams.and_then(clear_update_answer))
+        && let Err(error) = crate::update_answer::store(home, answer, version, asked_at)
+    {
+        eprintln!("could not store XProtect update answer: {error:#}");
+    }
     Reading {
         value,
         causes: installed
@@ -408,27 +446,25 @@ pub fn antimalware_signature_age_days_v2() -> Reading {
     }
 }
 
-/// The XProtect update that the `softwareupdate` listing names, when there is one.
-fn pending_xprotect(stdout: &str) -> Option<String> {
-    stdout
-        .lines()
-        .filter_map(|line| line.trim_end().strip_prefix("* Label: "))
-        .find(|label| label.to_ascii_lowercase().starts_with("xprotect"))
-        .map(str::to_owned)
+fn reading_for_answer(installed: Reading, answer: crate::update_answer::Answer) -> Reading {
+    match answer {
+        crate::update_answer::Answer::NonePending => Reading {
+            value: ControlValue::Integer(0),
+            causes: installed.causes,
+        },
+        crate::update_answer::Answer::Pending { label } => Reading {
+            value: installed.value,
+            causes: installed
+                .causes
+                .into_iter()
+                .chain(std::iter::once(Cause::XProtectPending { label }))
+                .collect(),
+        },
+    }
 }
 
-const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
-
-/// The result of version 2. `streams` is stdout and stderr of a `softwareupdate` run that exited
-/// with status 0 in time and was read whole, or None. `installed` is the version 1 value. Both streams
-/// must hold only the lines that the tool prints; any other line is an unclear answer.
-fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
-    if !matches!(installed, ControlValue::Integer(_)) {
-        return "unknown".into();
-    }
-    let Some((stdout, stderr)) = streams else {
-        return installed;
-    };
+fn clear_update_answer(streams: (&str, &str)) -> Option<crate::update_answer::Answer> {
+    let (stdout, stderr) = streams;
     let mut labels = Vec::new();
     for line in stdout.lines().map(str::trim_end) {
         let known = line.is_empty()
@@ -443,7 +479,7 @@ fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> Contr
         }
         match line.strip_prefix("* Label: ") {
             Some(name) if !name.is_empty() => labels.push(name),
-            _ => return installed,
+            _ => return None,
         }
     }
     let mut no_new = false;
@@ -451,16 +487,41 @@ fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> Contr
         match line {
             NO_NEW_SOFTWARE => no_new = true,
             "" | FOUND_UPDATES => {}
-            _ => return installed,
+            _ => return None,
         }
     }
-    let xprotect = labels
+    if let Some(label) = labels
         .iter()
-        .any(|label| label.to_ascii_lowercase().starts_with("xprotect"));
-    if xprotect || (no_new && !labels.is_empty()) || (!no_new && labels.is_empty()) {
-        installed
+        .find(|label| label.to_ascii_lowercase().starts_with("xprotect"))
+    {
+        return Some(crate::update_answer::Answer::Pending {
+            label: (*label).to_owned(),
+        });
+    }
+    if no_new && labels.is_empty() || !no_new && !labels.is_empty() {
+        Some(crate::update_answer::Answer::NonePending)
     } else {
-        ControlValue::Integer(0)
+        None
+    }
+}
+
+fn pending_xprotect(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("* Label: "))
+        .find(|label| label.to_ascii_lowercase().starts_with("xprotect"))
+        .map(str::to_owned)
+}
+
+const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
+
+fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
+    if !matches!(installed, ControlValue::Integer(_)) {
+        return "unknown".into();
+    }
+    match streams.and_then(clear_update_answer) {
+        Some(crate::update_answer::Answer::NonePending) => ControlValue::Integer(0),
+        Some(crate::update_answer::Answer::Pending { .. }) | None => installed,
     }
 }
 
@@ -1975,5 +2036,160 @@ mod cause_fixture_tests {
                 date: "2026-01-05".to_owned()
             }]
         );
+    }
+
+    fn installed(age: i32, version: &str) -> Reading {
+        Reading {
+            value: ControlValue::Integer(age),
+            causes: vec![Cause::XProtectFrom {
+                version: version.to_owned(),
+                date: "2026-12-01".to_owned(),
+            }],
+        }
+    }
+
+    fn no_update() -> (String, String) {
+        (String::new(), NO_NEW_SOFTWARE.to_owned())
+    }
+
+    #[test]
+    fn background_reuses_a_clear_answer_for_six_hours_and_recomputes_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home(dir.path().to_path_buf());
+        let mut queries = 0;
+        for check in 0..12 {
+            let reading = antimalware_signature_age_days_v2_with(
+                installed(20 + check / 12, "5367"),
+                Some(&home),
+                true,
+                1_000 + i64::from(check) * 300,
+                || {
+                    queries += 1;
+                    Some(no_update())
+                },
+            );
+            assert_eq!(reading.value, ControlValue::Integer(0));
+            assert!(reading.causes.contains(&Cause::XProtectFrom {
+                version: "5367".to_owned(),
+                date: "2026-12-01".to_owned(),
+            }));
+        }
+        assert_eq!(queries, 1);
+        let after_six_hours = antimalware_signature_age_days_v2_with(
+            installed(21, "5367"),
+            Some(&home),
+            true,
+            1_000 + crate::update_answer::MAX_AGE_SECONDS,
+            || {
+                queries += 1;
+                Some((
+                    "* Label: XProtectPlistConfigData_5400\n".into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(queries, 2);
+        assert_eq!(after_six_hours.value, ControlValue::Integer(21));
+    }
+
+    #[test]
+    fn foreground_queries_and_replaces_the_cached_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home(dir.path().to_path_buf());
+        crate::update_answer::store(
+            &home,
+            crate::update_answer::Answer::NonePending,
+            "5367",
+            1_000,
+        )
+        .unwrap();
+        let mut queries = 0;
+        let foreground = antimalware_signature_age_days_v2_with(
+            installed(20, "5367"),
+            Some(&home),
+            false,
+            1_001,
+            || {
+                queries += 1;
+                Some((
+                    "* Label: XProtectPlistConfigData_5400\n".into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(queries, 1);
+        assert_eq!(foreground.value, ControlValue::Integer(20));
+        assert!(foreground.causes.contains(&Cause::XProtectPending {
+            label: "XProtectPlistConfigData_5400".into()
+        }));
+        let reused = antimalware_signature_age_days_v2_with(
+            installed(24, "5367"),
+            Some(&home),
+            true,
+            1_002,
+            || panic!("a fresh foreground answer must be reused"),
+        );
+        assert_eq!(reused.value, ControlValue::Integer(24));
+        assert!(reused.causes.contains(&Cause::XProtectPending {
+            label: "XProtectPlistConfigData_5400".into()
+        }));
+    }
+
+    #[test]
+    fn failed_or_unclear_queries_are_not_cached_and_are_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home(dir.path().to_path_buf());
+        let mut queries = 0;
+        for response in [None, Some(("unexpected output".into(), String::new()))] {
+            let reading = antimalware_signature_age_days_v2_with(
+                installed(20, "5367"),
+                Some(&home),
+                true,
+                1_000 + i64::from(queries),
+                || {
+                    queries += 1;
+                    response.clone()
+                },
+            );
+            assert_eq!(reading.value, ControlValue::Integer(20));
+            assert_eq!(
+                crate::update_answer::recent(&home, "5367", 1_000 + i64::from(queries)),
+                None
+            );
+        }
+        assert_eq!(queries, 2);
+    }
+
+    #[test]
+    fn a_preview_queries_without_writing_and_unknown_version_one_does_not_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::Home(dir.path().to_path_buf());
+        let mut queries = 0;
+        let preview = antimalware_signature_age_days_v2_with(
+            installed(20, "5367"),
+            None,
+            true,
+            1_000,
+            || {
+                queries += 1;
+                Some(no_update())
+            },
+        );
+        assert_eq!(preview.value, ControlValue::Integer(0));
+        assert_eq!(queries, 1);
+        assert!(!home.file(crate::update_answer::FILE).exists());
+
+        let unknown = antimalware_signature_age_days_v2_with(
+            unknown_reading(),
+            Some(&home),
+            true,
+            1_001,
+            || {
+                queries += 1;
+                Some(no_update())
+            },
+        );
+        assert_eq!(unknown.value, ControlValue::from("unknown"));
+        assert_eq!(queries, 1);
     }
 }

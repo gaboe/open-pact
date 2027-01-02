@@ -657,7 +657,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "antimalware_signature_age_days",
-                "Antivirus se starými definicemi nepozná nové škodlivé programy. Proto firma žádá, aby se definice virů aktualizovaly pravidelně.",
+                "Antivirus se starými definicemi nepozná nové škodlivé programy. Plánovaná kontrola používá jasnou odpověď pro stejnou verzi XProtect až 6 hodin; ručně spuštěná kontrola se Apple zeptá vždy.",
             ),
             (
                 "antimalware_full_scan_age_days",
@@ -1131,8 +1131,8 @@ pub const WORDS: Words = Words {
                 "Jak staré jsou signatury antimalwaru",
             ),
             (
-                "How old the antimalware signatures are; on macOS 0 only when softwareupdate --list --include-config-data clearly shows no XProtect update pending and the version 1 value is known; with an XProtect update pending, an unclear or failed query, or output still open after the short grace, the version 1 value",
-                "Jak staré jsou signatury antimalwaru; na macOS 0 jen když příkaz softwareupdate --list --include-config-data jasně nehlásí žádnou čekající aktualizaci XProtectu a hodnota verze 1 je známá; s čekající aktualizací XProtectu, při nejasném nebo neúspěšném dotazu nebo výstupu, který je i po krátké lhůtě otevřený, je to hodnota verze 1",
+                "How old the antimalware signatures are; on macOS 0 only when softwareupdate --list --include-config-data clearly shows no XProtect update pending and the version 1 value is known; with an XProtect update pending or an unclear or failed query, the version 1 value; the scheduled job reuses a clear answer for the same XProtect version for up to 6 hours, and a check that a person starts always asks Apple",
+                "Jak staré jsou signatury antimalwaru; na macOS je hodnota 0 jen při jasném potvrzení, že nečeká aktualizace XProtectu, a při známé hodnotě verze 1; při čekající aktualizaci nebo nejasném či neúspěšném dotazu zůstává hodnota verze 1; plánovaná kontrola používá jasnou odpověď pro stejnou verzi XProtectu nejdéle 6 hodin a ručně spuštěná kontrola se Apple zeptá vždy",
             ),
             (
                 "Days since the last Windows Defender full scan",

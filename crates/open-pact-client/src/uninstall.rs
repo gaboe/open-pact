@@ -61,6 +61,7 @@ const KNOWN_FILES: &[&str] = &[
     "repo-scan.json",
     device_config::FILE,
     foreground_value::FILE,
+    crate::update_answer::FILE,
     schedule::APPLIED,
     "report-schedule.lock",
     "vpn-removal-pending",
@@ -1736,6 +1737,7 @@ mod tests {
     #[test]
     fn half_written_client_files_count_as_the_clients_only_in_the_form_the_client_writes() {
         let id = "0a1b2c3d-0000-4000-8000-0123456789ab";
+        assert!(is_known_file(crate::update_answer::FILE));
         // <name>.<uuid>.tmp, .<name>.<uuid>.tmp and the link form .<name>.<pid>.tmp.
         assert!(is_known_file(&format!(".repo-scan.json.{id}.tmp")));
         assert!(is_known_file(&format!("enrolment.json.{id}.tmp")));
