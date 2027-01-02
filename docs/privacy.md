@@ -2,7 +2,7 @@
 
 Last changed: 2027-01-02.
 
-This policy covers the command-line client, both desktop apps, the macOS menu bar helper, the gateway and the witness software. It describes the releases of the [gaboe/open-pact](https://github.com/gaboe/open-pact) repository. A build from a fork can differ.
+This policy covers the open-pact client (`open-pact-client`), the two desktop apps (`open-pact` and `open-pact-admin`), the macOS menu bar helper, the gateway and the witness software. It describes the releases of the [gaboe/open-pact](https://github.com/gaboe/open-pact) repository. A build from a fork can differ. open-pact is a proof of concept, not for production.
 
 ## Who is responsible
 
@@ -10,14 +10,14 @@ The open-pact project publishes software. The software sends no claims, keys or 
 
 A claim is a signed report about the security settings of your device. The gateway uses claims to decide whether to issue a VPN certificate and to see when a device stops reporting.
 
-The company signs a file called the manifest. It sets which results your device reports, how long the gateway keeps claims and who receives them. The manifest names the data controller in `data_controller`.
+The company signs a file called the manifest. It lists the results that your device reports and says how long the gateway keeps claims. It also names the recipients of claims that the company declares, and the data controller in `data_controller`.
 
 ## What stays on your device
 
-- The client does not encrypt the owner key file, VPN key file, software device key file or claim log. It sends public keys and signatures. Private keys stay on your device. See [Security](#security) for hardware keys.
-- The claim log, `claims.jsonl`, keeps the exact bytes of the request and answer after the client reads the full answer. It also keeps the recording time, hashes of the request and answer, the HTTP status, the origin of the gateway address and the device pseudonym (an identifier made from the device key). A lost or unreadable answer can leave no record of the send. The log can mark an answer as unverified. The client does not delete individual entries.
+- The client makes three private keys: a device key that signs claims, an owner key that signs the manifest, and a VPN key. The client never sends a private key. It sends only public keys and signatures. The client does not encrypt the owner key, the VPN key, a device key kept in a file, or the claim log. [Security](#security) says when the device key is in hardware.
+- The claim log, `claims.jsonl`, keeps the exact bytes of the request and answer after the client reads the full answer. It also keeps the recording time, hashes of the request and answer, the HTTP status, the gateway address without its path and the device pseudonym (an identifier made from the device key). A lost or unreadable answer can leave no record of the send. The log can mark an answer as unverified. The client does not delete individual entries.
 - The scheduled job keeps the last check results in `report-state.json` even when it sends no claim. The file can hold local explanations, whether the VPN probe succeeded and times of events. An explanation can name a browser profile. The job log, `schedule.log`, and its previous copy can also hold results and explanations. The claim contains no local explanations. The gateway makes its own reasons for its decision.
-- The client keeps your choices and join progress in `device.json`. On macOS, the job can reuse a recent browser protection result from `web-protection.json` if managed settings alone do not decide the result. A foreground check saves the result and its measurement time after the gateway accepts a claim and the client verifies the log checkpoint.
+- The client keeps your choices and join progress in `device.json`. On macOS, the job can reuse a recent browser protection result from `web-protection.json` if managed settings alone do not decide the result. The client saves this result and its time when you run a check yourself, the gateway accepts the claim, and the client has verified the answer.
 - [The file table in the README](../README.md#run) lists the main client files, including the signed manifest and VPN certificate.
 - The client app keeps its language, appearance, last seen version and menu bar choice in `open-pact-app/settings.json` in the configuration folder of your operating system. The macOS menu bar helper reads the local check status and saves your choice if you hide it.
 - The admin app keeps its cluster context, namespace, `kubectl` path and appearance in `open-pact-admin/settings.json`. It keeps copies of earlier manifests in `open-pact-admin/backups` in the local data folder. Its Terminal view keeps commands, input and output in memory. An invitation command can print an invitation and its note. Copying from Terminal puts the copied text on the clipboard.
@@ -25,7 +25,7 @@ The company signs a file called the manifest. It sets which results your device 
 
 ## What the client reads
 
-On Windows, running even one check can read all groups of settings together. A dry run uses the same checks.
+On Windows, a check can read all the security settings that the client knows, even if the manifest lists only one control. A dry run (`check --dry-run`) reads the same settings. [Controls by platform](controls.md) describes them.
 
 A job that runs as Windows SYSTEM can read the browser settings of every regular user profile, including profiles of people who are signed out. To find those settings, it reads profile paths and Windows account identifiers. It can read screen saver and PowerShell settings of signed-in users. The work account check uses the person at the console. SYSTEM is the default when you first join from an administrator prompt and have made no choice about how the job runs.
 
@@ -33,11 +33,15 @@ A result can reflect another person's settings. Tell the other people who use th
 
 On macOS, a browser protection check you run can read your browser profiles. The scheduled job reads managed settings and can reuse the [saved browser result](#what-stays-on-your-device).
 
+On Linux, a check can read your browser profiles. This includes a check by the scheduled job.
+
 The scheduled job also looks for detections by Windows Defender or ClamAV on Linux and for clearing of the Windows Security log. It looks for these events even if the manifest lists no control for them.
 
 ## What the client sends to the company gateway
 
-With your permission, the join wizard can send the first claim after the device is approved, even if you chose to leave automatic sending off. The client app can check again after you accept rules or run a fix. It can send a claim from that check. If it asks an active SYSTEM job to check, that job follows the schedule. On macOS, **Check Now** in the menu bar runs a check.
+When you join, you approve a first claim. The join wizard can send it after the company approves the device, even if you turned automatic sending off. The client app can also check and send a claim after you accept changed rules or run a fix. If a Windows SYSTEM job is active, the app asks that job to check. The job then sends a claim only when the schedule allows it. On macOS, **Check now** in the menu bar checks the computer and can send a claim.
+
+Automatic sending follows the schedule in the manifest that you signed. The scheduled job sends a claim when the interval in the schedule has passed. Some schedules also send a claim when the computer connects to the VPN.
 
 A new security event, a new failure, a control that passes again or removal of the local VPN certificate after a failure can trigger an extra claim when the schedule allows. The trigger does not add an event record to the claim.
 
@@ -99,8 +103,9 @@ The gateway software stores these records.
 
 - The device pseudonym, the control and the manifest.
 - When a failure or a missing result started, and when the gateway last saw a missing result. A failure record can also hold the end of the grace period (time to fix the problem).
-- The gateway distinguishes a failing or unknown result from a control that your signed manifest does not yet allow the device to report. It also keeps a separate record of when a known failure started. This record follows the device and control across manifest changes.
-- When the gateway accepts a passing result, it clears the known failure and the failure records for that control. A result that is present clears its missing-result record for the manifest the gateway evaluates. Accepting rules can remove duplicate registrations of the same device and clear grace records for controls whose results were not collected under the earlier rules.
+- Whether the result failed or was unknown, or whether your signed manifest does not yet allow the control.
+- A separate record of when a control was first known to fail. It stays when you accept a changed manifest, until the gateway accepts a passing result.
+- An accepted passing result removes the failure records of that control. A result that arrives removes the record that it was missing. Accepting changed rules can remove older registrations of your device and the records of controls that the earlier manifest did not collect.
 
 **Activity records**
 
@@ -115,7 +120,7 @@ The gateway software stores these records.
 **Transparency log and manifest history**
 
 - Entries for enrolment, approval and revocation hold a hash made from the pseudonym and a random value from the enrolment. Each new enrolment has its own random value. An entry for accepting rules holds that device hash and the accepted manifest hash. A manifest publication records the manifest hash. A claim cleanup records deletion counts.
-- Outside witnesses get checkpoints and proofs of how the log grew from the size each witness last saw. The entries stay on the gateway. A witness keeps its last checkpoints and the public log keys it trusts. In the demo, a witness can get its first log key from a configured address.
+- Outside witnesses get checkpoints and proofs of how the log grew, not the entries. The gateway sends an approved device only its own entries and entries about manifests. A witness keeps its last checkpoints and the public log keys it trusts.
 - Manifest versions: full text, hash, time, note of the administrator and whether the version is active.
 - Signatures of witnesses, with the checkpoint and the time of receipt.
 
@@ -131,7 +136,7 @@ The company can use [Microsoft Entra ID sign-in](entra.md). Then:
 
 **IP address and server logs**
 
-The gateway uses the source IP address to limit requests for one-time numbers, failed enrolments and Entra sign-ins. It keeps counts in memory with the address or, for ordinary IPv6 addresses, its network prefix. An entry can stay in memory after its counting window ends. When the table fills, a later request that needs a new counting window can clear expired entries. The gateway does not write the address to its database or log. A company proxy can see and log your original address.
+The gateway counts requests for each IP address to limit one-time numbers, failed enrolments and Entra sign-ins. For most IPv6 addresses it counts for the network. It keeps the counts only in memory. An address can stay there until the gateway clears old counts to make space, or restarts. The gateway does not write the address to its database or log. A company proxy can see and log your original address.
 
 Server logs include activity of the transparency log, details of sign-in problems and the expiry time of invitations. If the gateway cannot prepare a SIEM event after automatically approving a device, it logs a warning with the device pseudonym. If the company turns on the log of slow requests, it records the route, method, status class and duration.
 
@@ -167,11 +172,11 @@ The client and the desktop apps also connect to these hosts. Your computer shows
 | [Entra sign-in service](#microsoft-entra-id-sign-in), in your browser | You open the `/join` link of the company. | Do not open the link. Ask the company for an invitation instead. |
 | Kubernetes API of the company, from the admin app | You use the admin app with a selected cluster. | Do not use the admin app. |
 
-The client app offers a Windows Defender signature update command for you to copy. You decide whether to run it.
+The client app can show a command that updates the Windows Defender signatures. The app does not run it. If you run it, Windows looks for new signatures online.
 
 ## Subprocessors
 
-The manifest lists claim recipients in `claim_recipients`. See [Who is responsible](#who-is-responsible) for the roles of the project and the company. See [SIEM export](#siem-export) and [Entra sign-in](#microsoft-entra-id-sign-in) for the destinations the company can set.
+The software sends no claims, device identifiers, keys or telemetry to the open-pact project, so the project uses no subprocessors for them. The company can use its own service providers, for example for hosting, sign-in or a [SIEM](#siem-export). The company declares who receives claims in `claim_recipients` in the manifest. The software does not check that this list is complete. [Other network connections](#other-network-connections) lists the services that your computer contacts directly.
 
 ## Security
 
@@ -181,7 +186,7 @@ The manifest lists claim recipients in `claim_recipients`. See [Who is responsib
 - The gateway encrypts each stored claim and its identifying data with a key for the month in which the claim is due for deletion. The operator's key encrypts the month keys. The time of receipt, deletion deadline, key month and allowed or denied flag are outside this encryption, as are device records, invitations and [SIEM files](#siem-export).
 - The Docker Compose demo uses a publicly known key if the operator sets no key. Keep real device data out of the demo.
 
-open-pact is a proof of concept, not for production. It has no attestation: the gateway cannot verify that a claim comes from an unchanged client or from a hardware key.
+open-pact has no attestation: the gateway cannot verify that a claim comes from an unchanged client or from a hardware key.
 
 ## Retention and deletion
 
@@ -203,11 +208,18 @@ Most client files stay until you remove them or run `uninstall`. The client repl
 
 The Windows SYSTEM job keeps its state and log under `%ProgramData%\open-pact\system`. The account the job runs for can read its state. `uninstall` leaves the job and those files in place. Ask an administrator to follow the [Windows removal steps](windows-machine-install.md#remove-the-package) for the job and its files.
 
-[`uninstall`](client.md#remove-open-pact) removes the scheduled job that runs as you and the macOS menu bar helper's job. It removes the device key and the client files it recognizes, including the claim log. If your account cannot delete the Windows TPM key, the key and the file that names it stay. An account with permission to delete the key can remove it. The program, desktop app settings and backups, Windows update and installation files outside the client folder, and files you added also stay. Run `open-pact-client uninstall --dry-run` to see the removal plan.
+[`uninstall`](client.md#remove-open-pact) removes the scheduled job that runs as you and the macOS menu bar helper's job. It removes the device key and the client files it recognizes, including the claim log. These things stay:
+
+- a Windows TPM key that your account cannot delete, and the file that names it. An account with permission can remove them.
+- the program, and the settings and backups of the desktop apps
+- Windows update and installation files outside the client folder
+- files that you added
+
+Run `open-pact-client uninstall --dry-run` to see the removal plan.
 
 ## Your choices
 
-- Read the manifest before you sign it. Interactive `join` shows the controller, claim recipients and claim retention period, and gives you the path to the full manifest. The client app's join screen and `join --preview` omit those three fields.
+- Read the manifest before you sign it. Interactive `join` in a terminal shows the controller, the claim recipients and how long claims are kept, and gives you the path to the full manifest. The client app's join screen and `join --preview` do not show these three. Before you sign there, ask the company for the manifest, or open `/v1/manifest` at the gateway address in a browser.
 - Run `open-pact-client check --dry-run` on a joined device to preview a claim. It does not send the claim or make a signed request about your device. It still requests the manifest and log data from the gateway, and it can start `softwareupdate` (see [Other network connections](#other-network-connections)).
 - Run `open-pact-client log show` to read the decoded claims and recorded answers. For the full recorded request, including the VPN certificate request and any attached manifest, run `open-pact-client log show --json` and read `sends[].raw`.
 - Run `open-pact-client schedule off` to stop automatic sending. For a Windows SYSTEM job, see the [removal steps above](#retention-and-deletion). After you finish joining, `accept` can turn scheduled sending back on if the manifest has a schedule and the job is installed successfully. This can happen even if the manifest did not change.
