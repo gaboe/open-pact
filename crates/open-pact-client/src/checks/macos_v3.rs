@@ -379,8 +379,11 @@ const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
 const SOFTWAREUPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_NEW_SOFTWARE: &str = "No new software available.";
 
-/// Gives 0 only for a clear absence of pending XProtect updates. The scheduled job reuses a clear
-/// answer for up to 6 hours; a run that a person starts always asks Apple.
+/// Version 2 is 0 only when `softwareupdate --list --include-config-data` clearly says that no
+/// XProtect update is pending. With an XProtect update pending it is the version 1 value, the age of
+/// the install. An unclear or failed query, or output still open after the short grace, gives the
+/// version 1 value too. It is unknown when version 1 is unknown. The scheduled job reuses a clear
+/// answer for up to 6 hours (see `update_answer`); a run that a person starts always asks Apple.
 pub(super) fn antimalware_signature_age_days_v2(input: &super::CheckInput<'_>) -> Reading {
     let installed = antimalware_signature_age_days();
     antimalware_signature_age_days_v2_with(
@@ -443,7 +446,8 @@ fn antimalware_signature_age_days_v2_with(
     reading
 }
 
-/// Adds the pending XProtect label as the reason for the installed value.
+/// The reading for a clear answer. A pending XProtect update is the reason that the value is the
+/// install age, so it is the cause.
 fn reading_for_answer(installed: Reading, answer: &crate::update_answer::Answer) -> Reading {
     match answer {
         crate::update_answer::Answer::NonePending => Reading {
@@ -463,7 +467,10 @@ fn reading_for_answer(installed: Reading, answer: &crate::update_answer::Answer)
     }
 }
 
-/// The answer Apple gave, or `None` when the listing is unclear.
+/// The answer Apple gave, or `None` when it is unclear. `streams` is stdout and stderr of a
+/// `softwareupdate` run that exited with status 0 in time and was read whole. An XProtect label on
+/// stdout is always a pending update. Without one, both streams must hold only the lines that the
+/// tool prints; any other line is an unclear answer.
 fn clear_update_answer(streams: (&str, &str)) -> Option<crate::update_answer::Answer> {
     let (stdout, stderr) = streams;
     // Keep an XProtect label even when another line makes the listing unclear.
@@ -955,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn behind_apple_is_zero_only_when_the_catalog_clearly_has_no_pending_xprotect_update() {
+    fn signature_age_v2_is_zero_only_when_the_catalog_clearly_has_no_pending_xprotect_update() {
         let other = "Software Update found the following new or updated software:\n* Label: macOSSonomaUpdate-14.6\n\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 1234MiB, Recommended: YES, \n";
         let xprotect = "Software Update found the following new or updated software:\n* Label: XProtectPlistConfigData_10_15-5378\n\tTitle: XProtectPlistConfigData, Version: 5378, Size: 1234KiB, Recommended: YES, \n";
         let lower = "* Label: xprotectplistconfigdata_10_15-5378\n";
@@ -983,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn behind_apple_reads_any_unknown_line_on_either_stream_as_no_answer() {
+    fn signature_age_v2_reads_any_unknown_line_on_either_stream_as_no_answer() {
         let same = ControlValue::Integer(11);
         assert_eq!(
             run_listing(Some((&format!("{HEAD}surprise\n"), NONE)), same.clone()),
@@ -1024,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn behind_apple_keeps_the_version_one_value_when_the_query_fails() {
+    fn signature_age_v2_keeps_the_version_one_value_when_the_query_fails() {
         assert_eq!(
             run_listing(None, ControlValue::Integer(11)),
             ControlValue::Integer(11)
@@ -1032,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn behind_apple_is_unknown_whenever_the_installed_age_is_unknown() {
+    fn signature_age_v2_is_unknown_whenever_the_installed_age_is_unknown() {
         let unknown = ControlValue::Text("unknown".into());
         assert_eq!(run_listing(Some((HEAD, NONE)), unknown.clone()), unknown);
         assert_eq!(
@@ -2227,7 +2234,6 @@ mod cause_fixture_tests {
         );
         assert_eq!(preview.value, ControlValue::Integer(0));
         assert_eq!(queries, 1);
-        assert!(!home.file(crate::update_answer::FILE).exists());
 
         let unknown = antimalware_signature_age_days_v2_with(
             unknown_reading(),

@@ -624,7 +624,7 @@ fn due_text(state_home: Result<Home>, schedule: &Schedule) -> Vec<String> {
 ///
 /// - Checks: on the VPN every `check` of the schedule and on the first wake after a connect;
 ///   elsewhere only where the schedule sends from any network, every five minutes. A claim that is
-///   due always runs fresh checks first. `check_floor` raises the VPN check period (Windows).
+///   due runs the checks first. `check_floor` raises the VPN check period (Windows).
 /// - Sends: where the schedule allows a claim at this place, at once when a result got worse or a
 ///   failing control passes again, at once on a connect (unless a claim was answered within the
 ///   last five minutes; the flat 0.7 form waits for its interval), and when the interval has passed.
