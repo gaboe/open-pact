@@ -141,6 +141,8 @@ pub(crate) enum Run<'a> {
 pub(crate) struct CheckInput<'a> {
     pub(crate) control: &'a Control,
     pub(crate) device_config: Option<&'a DeviceConfig>,
+    /// The client home, where a check may keep an answer for the job. `None` for a preview, which
+    /// writes nothing.
     pub(crate) home: Option<&'a crate::home::Home>,
     pub(crate) run: Run<'a>,
 }

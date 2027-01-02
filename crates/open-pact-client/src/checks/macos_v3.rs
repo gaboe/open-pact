@@ -379,13 +379,14 @@ const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
 const SOFTWAREUPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_NEW_SOFTWARE: &str = "No new software available.";
 
+/// Gives 0 only for a clear absence of pending XProtect updates. The scheduled job reuses a clear
+/// answer for up to 6 hours; a run that a person starts always asks Apple.
 pub(super) fn antimalware_signature_age_days_v2(input: &super::CheckInput<'_>) -> Reading {
     let installed = antimalware_signature_age_days();
-    let background = matches!(input.run, super::Run::Background { .. });
     antimalware_signature_age_days_v2_with(
         installed,
         input.home,
-        background,
+        input.run,
         time::OffsetDateTime::now_utc().unix_timestamp(),
         || {
             super::exec::run_status_strict(
@@ -398,12 +399,13 @@ pub(super) fn antimalware_signature_age_days_v2(input: &super::CheckInput<'_>) -
     )
 }
 
+/// Uses the job's recent answer or asks once, then keeps a clear answer for that XProtect version.
 fn antimalware_signature_age_days_v2_with(
     installed: Reading,
     home: Option<&crate::home::Home>,
-    background: bool,
+    run: super::Run<'_>,
     now: i64,
-    mut query: impl FnMut() -> Option<(String, String)>,
+    query: impl FnOnce() -> Option<(String, String)>,
 ) -> Reading {
     if !matches!(installed.value, ControlValue::Integer(_)) {
         return installed;
@@ -412,7 +414,7 @@ fn antimalware_signature_age_days_v2_with(
         Cause::XProtectFrom { version, .. } => Some(version.as_str()),
         _ => None,
     });
-    let cached = background
+    let cached = matches!(run, super::Run::Background { .. })
         .then(|| {
             home.zip(version)
                 .and_then(|(home, version)| crate::update_answer::recent(home, version, now))
@@ -426,26 +428,24 @@ fn antimalware_signature_age_days_v2_with(
     let streams = listing
         .as_ref()
         .map(|(stdout, stderr)| (stdout.as_str(), stderr.as_str()));
-    let value = behind_apple(streams, installed.value.clone());
-    let pending = streams
-        .and_then(|(stdout, _)| pending_xprotect(stdout))
-        .filter(|_| matches!(value, ControlValue::Integer(_)));
-    if let (Some(home), Some(version), Some(answer)) =
-        (home, version, streams.and_then(clear_update_answer))
+    let answer = streams.and_then(clear_update_answer);
+    if let (Some(home), Some(version), Some(answer)) = (home, version, answer.as_ref())
         && let Err(error) = crate::update_answer::store(home, answer, version, asked_at)
     {
-        eprintln!("could not store XProtect update answer: {error:#}");
+        eprintln!(
+            "warning: could not keep the XProtect update answer for the scheduled job: {error:#}"
+        );
     }
-    Reading {
-        value,
-        causes: installed
-            .causes
-            .into_iter()
-            .chain(pending.map(|label| Cause::XProtectPending { label }))
-            .collect(),
+    match answer {
+        Some(answer) => reading_for_answer(installed, answer),
+        None => Reading {
+            value: installed.value,
+            causes: installed.causes,
+        },
     }
 }
 
+/// Adds the pending XProtect label as the reason for the installed value.
 fn reading_for_answer(installed: Reading, answer: crate::update_answer::Answer) -> Reading {
     match answer {
         crate::update_answer::Answer::NonePending => Reading {
@@ -463,8 +463,13 @@ fn reading_for_answer(installed: Reading, answer: crate::update_answer::Answer) 
     }
 }
 
+/// The answer Apple gave, or `None` when the listing is unclear.
 fn clear_update_answer(streams: (&str, &str)) -> Option<crate::update_answer::Answer> {
     let (stdout, stderr) = streams;
+    // Keep an XProtect label even when another line makes the listing unclear.
+    if let Some(label) = pending_xprotect(stdout) {
+        return Some(crate::update_answer::Answer::Pending { label });
+    }
     let mut labels = Vec::new();
     for line in stdout.lines().map(str::trim_end) {
         let known = line.is_empty()
@@ -490,14 +495,6 @@ fn clear_update_answer(streams: (&str, &str)) -> Option<crate::update_answer::An
             _ => return None,
         }
     }
-    if let Some(label) = labels
-        .iter()
-        .find(|label| label.to_ascii_lowercase().starts_with("xprotect"))
-    {
-        return Some(crate::update_answer::Answer::Pending {
-            label: (*label).to_owned(),
-        });
-    }
     if no_new && labels.is_empty() || !no_new && !labels.is_empty() {
         Some(crate::update_answer::Answer::NonePending)
     } else {
@@ -505,6 +502,7 @@ fn clear_update_answer(streams: (&str, &str)) -> Option<crate::update_answer::An
     }
 }
 
+/// The first XProtect update label, if stdout names one.
 fn pending_xprotect(stdout: &str) -> Option<String> {
     stdout
         .lines()
@@ -515,6 +513,8 @@ fn pending_xprotect(stdout: &str) -> Option<String> {
 
 const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
 
+/// Returns 0 only for a clear absence of XProtect updates; otherwise the installed value.
+#[cfg(test)]
 fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
     if !matches!(installed, ControlValue::Integer(_)) {
         return "unknown".into();
@@ -2053,15 +2053,17 @@ mod cause_fixture_tests {
     }
 
     #[test]
-    fn background_reuses_a_clear_answer_for_six_hours_and_recomputes_age() {
+    fn background_reuses_a_clear_answer_for_six_hours() {
         let dir = tempfile::tempdir().unwrap();
         let home = crate::home::Home(dir.path().to_path_buf());
         let mut queries = 0;
         for check in 0..12 {
             let reading = antimalware_signature_age_days_v2_with(
-                installed(20 + check / 12, "5367"),
+                installed(20, "5367"),
                 Some(&home),
-                true,
+                crate::checks::Run::Background {
+                    web_protection: None,
+                },
                 1_000 + i64::from(check) * 300,
                 || {
                     queries += 1;
@@ -2078,7 +2080,9 @@ mod cause_fixture_tests {
         let after_six_hours = antimalware_signature_age_days_v2_with(
             installed(21, "5367"),
             Some(&home),
-            true,
+            crate::checks::Run::Background {
+                web_protection: None,
+            },
             1_000 + crate::update_answer::MAX_AGE_SECONDS,
             || {
                 queries += 1;
@@ -2098,7 +2102,7 @@ mod cause_fixture_tests {
         let home = crate::home::Home(dir.path().to_path_buf());
         crate::update_answer::store(
             &home,
-            crate::update_answer::Answer::NonePending,
+            &crate::update_answer::Answer::NonePending,
             "5367",
             1_000,
         )
@@ -2107,12 +2111,12 @@ mod cause_fixture_tests {
         let foreground = antimalware_signature_age_days_v2_with(
             installed(20, "5367"),
             Some(&home),
-            false,
+            crate::checks::Run::Foreground,
             1_001,
             || {
                 queries += 1;
                 Some((
-                    "* Label: XProtectPlistConfigData_5400\n".into(),
+                    "* Label: XProtectPlistConfigData_5400\nsurprise\n".into(),
                     String::new(),
                 ))
             },
@@ -2125,7 +2129,9 @@ mod cause_fixture_tests {
         let reused = antimalware_signature_age_days_v2_with(
             installed(24, "5367"),
             Some(&home),
-            true,
+            crate::checks::Run::Background {
+                web_protection: None,
+            },
             1_002,
             || panic!("a fresh foreground answer must be reused"),
         );
@@ -2139,12 +2145,22 @@ mod cause_fixture_tests {
     fn failed_or_unclear_queries_are_not_cached_and_are_retried() {
         let dir = tempfile::tempdir().unwrap();
         let home = crate::home::Home(dir.path().to_path_buf());
+        crate::update_answer::store(
+            &home,
+            &crate::update_answer::Answer::NonePending,
+            "5367",
+            1_000 - crate::update_answer::MAX_AGE_SECONDS,
+        )
+        .unwrap();
+        let previous = std::fs::read(home.file(crate::update_answer::FILE)).unwrap();
         let mut queries = 0;
         for response in [None, Some(("unexpected output".into(), String::new()))] {
             let reading = antimalware_signature_age_days_v2_with(
                 installed(20, "5367"),
                 Some(&home),
-                true,
+                crate::checks::Run::Background {
+                    web_protection: None,
+                },
                 1_000 + i64::from(queries),
                 || {
                     queries += 1;
@@ -2152,6 +2168,10 @@ mod cause_fixture_tests {
                 },
             );
             assert_eq!(reading.value, ControlValue::Integer(20));
+            assert_eq!(
+                std::fs::read(home.file(crate::update_answer::FILE)).unwrap(),
+                previous
+            );
             assert_eq!(
                 crate::update_answer::recent(&home, "5367", 1_000 + i64::from(queries)),
                 None
@@ -2168,7 +2188,7 @@ mod cause_fixture_tests {
         let preview = antimalware_signature_age_days_v2_with(
             installed(20, "5367"),
             None,
-            true,
+            crate::checks::Run::Foreground,
             1_000,
             || {
                 queries += 1;
@@ -2182,7 +2202,9 @@ mod cause_fixture_tests {
         let unknown = antimalware_signature_age_days_v2_with(
             unknown_reading(),
             Some(&home),
-            true,
+            crate::checks::Run::Background {
+                web_protection: None,
+            },
             1_001,
             || {
                 queries += 1;

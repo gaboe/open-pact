@@ -1,17 +1,20 @@
-pub(crate) const FILE: &str = "xprotect-update.json";
+//! Apple's last clear answer about XProtect updates, kept for the scheduled job.
+//!
+//! Each `softwareupdate --list` makes macOS do a full update scan, so the job does not ask at every
+//! check. It reuses a clear answer for the same XProtect version for up to 6 hours. A run that a
+//! person starts always asks, and its answer replaces the stored one.
 
-#[cfg(any(target_os = "macos", test))]
 use crate::home::Home;
-#[cfg(any(target_os = "macos", test))]
 use anyhow::Result;
-#[cfg(any(target_os = "macos", test))]
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "macos", test))]
+/// The file in the client home.
+pub(crate) const FILE: &str = "xprotect-update.json";
+
+/// How long the job reuses an answer.
 pub(crate) const MAX_AGE_SECONDS: i64 = 6 * 60 * 60;
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub(crate) enum Answer {
     NonePending,
@@ -19,26 +22,25 @@ pub(crate) enum Answer {
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     answer: Answer,
+    /// The installed XProtect version when Apple was asked.
     version: String,
+    /// When the query started, in seconds since 1970.
     asked_at: i64,
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn store(home: &Home, answer: Answer, version: &str, asked_at: i64) -> Result<()> {
-    let stored = Stored {
-        answer,
-        version: version.to_owned(),
-        asked_at,
-    };
+/// Keeps Apple's answer in place of the previous one.
+pub(crate) fn store(home: &Home, answer: &Answer, version: &str, asked_at: i64) -> Result<()> {
+    let stored = serde_json::json!({"answer": answer, "version": version, "asked_at": asked_at});
     home.write(FILE, &serde_json::to_vec_pretty(&stored)?)?;
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+/// The stored answer, when it is for `version`, younger than 6 hours and not from the future.
+/// `None` in every other case, also when the file does not read.
 pub(crate) fn recent(home: &Home, version: &str, now: i64) -> Option<Answer> {
     let stored: Stored = home.read_json(FILE).ok()??;
     let age = now.checked_sub(stored.asked_at)?;
@@ -58,7 +60,7 @@ mod tests {
     #[test]
     fn reuses_only_a_recent_answer_for_the_same_version() {
         let (_dir, home) = home();
-        store(&home, Answer::NonePending, "5367", 1_000).unwrap();
+        store(&home, &Answer::NonePending, "5367", 1_000).unwrap();
         assert_eq!(recent(&home, "5367", 1_000), Some(Answer::NonePending));
         assert_eq!(
             recent(&home, "5367", 1_000 + MAX_AGE_SECONDS - 1),
@@ -81,5 +83,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recent(&home, "5367", 1_000), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home) = home();
+        store(&home, &Answer::NonePending, "5367", 1_000).unwrap();
+        let mode = std::fs::metadata(dir.path().join(FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [FILE]);
     }
 }
