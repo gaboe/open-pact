@@ -477,6 +477,13 @@ fn test_stable_manifests_name_the_msi_hash_product_code_and_display_version() {
     let locale = fs::read_to_string(winget.join("gaboe.open-pact.locale.en-US.yaml")).unwrap();
     has(&locale, "winget-manifest.defaultLocale.1.28.0.schema.json");
     has(&locale, "ManifestVersion: 1.28.0");
+    has(
+        &locale,
+        "\nPrivacyUrl: https://github.com/gaboe/open-pact/blob/main/docs/privacy.md\n",
+    );
+    has(&locale, "proof of concept, not for production");
+    // The URL above points at this file; a move or a delete must not leave it dead.
+    assert!(root().join("docs/privacy.md").is_file());
 }
 
 #[test]

@@ -13,7 +13,7 @@ Status: proof of concept, not for production. On macOS, `join` tries a Secure En
 
 ## Guides
 
-See the [deployment and client guides](docs/README.md).
+See the [deployment and client guides](docs/README.md). The [privacy policy](docs/privacy.md) lists the data that the client sends and the gateway stores.
 
 ## Run
 
@@ -53,8 +53,12 @@ The client keeps its files in `~/.config/open-pact/`, or in the directory given 
 | `vpn/current` | Unix directory link to `vpn/<generation>/`; Windows text file containing the selected generation name |
 | `company-key.txt`, `log-key.txt` | the company key fingerprint and the log key, pinned from the invitation at `join` |
 | `log-checkpoint.txt` | the last verified, gateway-signed log checkpoint |
-| `claims.jsonl` | every claim sent and every response, byte for byte |
-| `schedule.log` | notes from the scheduled job that need you: a changed manifest, a denial, a log alarm, an error. The OS also appends the job's output here. The job moves the file to `schedule.log.1` at the start of a run when it has reached 256 KiB, and keeps one old copy |
+| `claims.jsonl` | claim requests and full responses that the client recorded, byte for byte |
+| `device.json` | your automatic sending choices and join progress |
+| `report-state.json` | scheduled job state and last check results, even when the job sent no claim |
+| `schedule-applied.json` | settings applied to the scheduled job |
+| `web-protection.json` | a browser protection result that the macOS job can reuse |
+| `schedule.log` | scheduled job notices and output; the job keeps one old copy, `schedule.log.1`, when the log reaches 256 KiB |
 | `claim.lock` | lock that keeps `check`, `accept`, and the gateway part of the scheduled job from running at the same time |
 | `legacy-notice.json` | which surfaces already showed the notice about an ignored `open-pact.toml` |
 
