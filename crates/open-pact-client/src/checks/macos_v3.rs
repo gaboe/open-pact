@@ -2218,7 +2218,7 @@ mod cause_fixture_tests {
     }
 
     #[test]
-    fn a_preview_queries_without_writing_and_unknown_version_one_does_not_query() {
+    fn a_run_without_a_home_queries_and_unknown_version_one_does_not_query() {
         let dir = tempfile::tempdir().unwrap();
         let home = crate::home::Home(dir.path().to_path_buf());
         let mut queries = 0;
